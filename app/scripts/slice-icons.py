@@ -107,6 +107,16 @@ for i, letter in enumerate(letters):
     sq.paste(t, ((side - t.width) // 2, (side - t.height) // 2))
     sq.resize((160, 160), Image.LANCZOS).save(os.path.join(UI, f"drive-{letter}.png"))
 
+# Y: and Z: come as a separate two-icon sheet (also with real alpha)
+yz = Image.open(os.path.join(SRC, "iconset-yz.png")).convert("RGBA")
+for letter, half in (("Y", yz.crop((0, 0, yz.width // 2, yz.height))), ("Z", yz.crop((yz.width // 2, 0, yz.width, yz.height)))):
+    box = half.getchannel("A").point(lambda v: 255 if v > 128 else 0).getbbox()
+    t = half.crop(box)
+    edge = int(max(t.size) * 1.16)  # extra margin so the tile is as large as in the A-X sheet
+    sq = Image.new("RGBA", (edge, edge), (0, 0, 0, 0))
+    sq.paste(t, ((edge - t.width) // 2, (edge - t.height) // 2))
+    sq.resize((160, 160), Image.LANCZOS).save(os.path.join(UI, f"drive-{letter}.png"))
+
 # ---------------- App-Icon ----------------
 app_sheet = Image.open(os.path.join(SRC, "iconset-app.png")).convert("RGB")
 icon = cut(app_sheet.crop((370, 40, 680, 350)))

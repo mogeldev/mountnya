@@ -6,7 +6,7 @@
 
 !macro NSIS_HOOK_POSTINSTALL
   ; ---- WinFsp -------------------------------------------------------
-  IfFileExists "$PROGRAMFILES64\WinFsp\bin\winfsp-x64.dll" MountNya_winfsp_done
+  IfFileExists "$PROGRAMFILES32\WinFsp\bin\winfsp-x64.dll" MountNya_winfsp_done
     DetailPrint "MountNya: installing WinFsp ..."
     nsExec::ExecToStack 'msiexec.exe /i "$INSTDIR\deps\winfsp.msi" /qn /norestart'
     Pop $0

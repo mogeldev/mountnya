@@ -34,7 +34,7 @@
   }
 
   /* ---------- Header ---------- */
-  .top{position:relative;display:flex;align-items:center;gap:11px;padding:15px 16px 10px}
+  .top{position:relative;z-index:1;display:flex;align-items:center;gap:11px;padding:15px 16px 10px}
   .app-mark{width:38px;height:38px;border-radius:12px;flex:none;
     background:linear-gradient(150deg,#b9a6ff,#8f7bf3);display:grid;place-items:center;
     color:#fff;box-shadow:0 6px 14px rgba(124,102,230,.35), inset 0 1px 0 rgba(255,255,255,.5)}
@@ -47,7 +47,7 @@
   .icon-btn:hover{background:rgba(255,255,255,.7);color:#5a5e80}
   .top .icon-btn{color:#c9ccee}.top .icon-btn:hover{background:rgba(255,255,255,.12);color:#fff}
   .icon-btn svg{width:18px;height:18px}
-  .header-pet{position:absolute;right:52px;top:-6px;width:76px;height:76px;object-fit:contain;pointer-events:none;z-index:1;filter:drop-shadow(0 8px 14px rgba(120,100,180,.16))}
+  .header-pet{position:absolute;right:52px;top:8px;width:92px;height:92px;object-fit:contain;pointer-events:none;z-index:1;filter:drop-shadow(0 8px 14px rgba(120,100,180,.16))}
 
   /* ---------- Banner ---------- */
   .banner{display:flex;align-items:center;gap:8px;margin:2px 14px 8px;padding:8px 10px;
@@ -57,7 +57,7 @@
   .banner button{border:0;border-radius:8px;padding:5px 9px;background:#8b7cf6;color:#fff;font-size:11px;font-weight:700}
 
   /* ---------- List ---------- */
-  .list{flex:1;min-height:0;overflow-y:auto;padding:2px 12px 8px;display:flex;flex-direction:column;gap:9px}
+  .list{position:relative;z-index:2;flex:1;min-height:0;overflow-y:auto;padding:2px 12px 8px;display:flex;flex-direction:column;gap:9px}
   .list::-webkit-scrollbar{width:6px}
   .list::-webkit-scrollbar-thumb{background:rgba(130,130,180,.25);border-radius:99px}
 
@@ -115,7 +115,6 @@
   .foot-link:hover{background:rgba(255,255,255,.08)}
   .foot-link svg{width:16px;height:16px;color:#a9acd0;flex:none}
   .foot-link .chev{margin-left:auto;width:13px;height:13px;color:#a9acd0}
-  .build{margin:5px 8px 0;font-size:10.5px;color:#8a8db3;letter-spacing:.15px}
 
   /* ---------- Manage ---------- */
   .view{position:absolute;inset:0;display:flex;flex-direction:column;background:linear-gradient(180deg,#f4f6ff,#fbf7ff 60%,#fff6fb);
@@ -154,6 +153,7 @@
     background:rgba(255,255,255,.9);color:var(--ink);font:inherit;font-size:12px;min-width:0;outline:none}
   .field input:focus,.field select:focus{border-color:rgba(139,124,246,.75);box-shadow:0 0 0 3px rgba(139,124,246,.16)}
   .check{display:flex;align-items:center;gap:7px;margin-top:7px;font-size:11.5px;color:#5d6183}
+  .app-autostart{margin:8px 2px 14px}
   .check input{width:15px;height:15px;accent-color:#8b7cf6}
   .form-actions{display:flex;gap:7px;margin-top:11px}
   .btn{height:34px;padding:0 13px;border:0;border-radius:10px;font-size:12px;font-weight:700}
@@ -186,7 +186,7 @@
         <circle cx="12" cy="12" r="3.1"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>
       </svg>
     </button>
-    <img class="header-pet" src="assets/mascot-header.png" alt="" onerror="this.remove()">
+    <img class="header-pet" src="assets/mascot-header.png" alt="">
   </header>
 
   <div class="banner" id="depsBanner" hidden>
@@ -206,7 +206,6 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M6.3 6.6a8 8 0 1 0 11.4 0"/></svg>
       Quit
     </button>
-    <p class="build">sshfs-win 3.7 · WinFsp 2.0</p>
   </footer>
 
   <!-- Verwalten -->
@@ -235,17 +234,13 @@
           <div class="field"><label for="fAuth">Authentication</label>
             <select id="fAuth">
               <option value="password">Password</option>
-              <option value="key">Key file</option>
-              <option value="agent">SSH agent</option>
+              <option value="key">Default SSH key (~/.ssh)</option>
             </select>
           </div>
           <div class="field"><label for="fDrive">Drive</label><select id="fDrive"></select></div>
           <div class="field full" id="secretWrap"><label for="fSecret" id="secretLabel">Password</label><input id="fSecret" type="password" autocomplete="new-password" placeholder="stored in Windows Credential Manager"></div>
-          <div class="field full" id="keyWrap" hidden><label for="fKey">Key file</label><input id="fKey" autocomplete="off" placeholder="C:\Users\du\.ssh\id_ed25519" spellcheck="false"></div>
           <div class="field full"><label for="fRemote">Remote path</label><input id="fRemote" autocomplete="off" placeholder="/var/www" spellcheck="false"></div>
         </div>
-        <label class="check"><input type="checkbox" id="fAutostart"> Connect automatically at sign-in</label>
-        <label class="check"><input type="checkbox" id="fReadonly"> Mount read-only</label>
         <p class="form-error" id="formError" role="alert"></p>
         <div class="form-actions">
           <button type="button" class="btn ghost" id="btnCancel">Cancel</button>
@@ -253,7 +248,7 @@
         </div>
       </form>
 
-      <label class="check" style="margin:8px 2px 14px"><input type="checkbox" id="autostartApp"> Start MountNya at sign-in</label>
+      <label class="check app-autostart"><input type="checkbox" id="autostartApp"> Start MountNya at sign-in</label>
     </div>
   </section>
 
@@ -274,16 +269,17 @@
   const DEMO = {
     servers: [
       { id: "hetzner-web", name: "Hetzner Web", host: "web01.hetzner.de", port: 22, user: "root",
-        auth: "key", keyPath: "~/.ssh/id_ed25519", remote: "/var/www", drive: "W", readonly: false, autostart: true },
+        auth: "key", remote: "/var/www", drive: "W" },
       { id: "nas-zuhause", name: "NAS Zuhause", host: "192.168.1.20", port: 22, user: "admin",
-        auth: "password", keyPath: "", remote: "/volume1", drive: "N", readonly: false, autostart: false },
+        auth: "password", remote: "/volume1", drive: "N" },
       { id: "dev-box", name: "Dev Box", host: "devbox.local", port: 2222, user: "dev",
-        auth: "key", keyPath: "~/.ssh/id_ed25519", remote: "/home/dev", drive: "S", readonly: false, autostart: true },
+        auth: "key", remote: "/home/dev", drive: "S" },
       { id: "backup", name: "Backup", host: "backup.example.com", port: 22, user: "backup",
-        auth: "key", keyPath: "~/.ssh/id_ed25519", remote: "/srv/backup", drive: "B", readonly: true, autostart: false }
+        auth: "key", remote: "/srv/backup", drive: "B" }
     ],
     usedDrives: ["C", "D", "W", "S"],
-    deps: { winfsp: true, sshfs: true, sshfsPath: "C:\\Program Files\\SSHFS-Win\\bin\\sshfs-win.exe" },
+    mounted: ["W", "S"],
+    deps: { winfsp: true, sshfs: true },
     autostart: true
   };
   let demo = structuredClone(DEMO);
@@ -299,7 +295,7 @@
     },
     delete_server: async ({ id }) => {
       demo.servers = demo.servers.filter((s) => s.id !== id);
-      demo.usedDrives = demo.usedDrives.filter((d) => !(demo.servers.some((s) => s.drive === d)));
+      demo.mounted = demo.mounted.filter((d) => demo.servers.some((s) => s.drive === d));
       return structuredClone(stripRuntime(demo));
     },
     mount_server: async ({ id }) => {
@@ -307,26 +303,27 @@
       await new Promise((r) => setTimeout(r, 700));
       if (s.host.includes("backup")) throw "Host unreachable: " + s.host;
       if (!demo.usedDrives.includes(s.drive)) demo.usedDrives.push(s.drive);
+      demo.mounted.push(s.drive);
       return structuredClone(stripRuntime(demo));
     },
     unmount_server: async ({ id }) => {
       const s = demo.servers.find((x) => x.id === id);
       await new Promise((r) => setTimeout(r, 350));
       demo.usedDrives = demo.usedDrives.filter((d) => d !== s.drive);
+      demo.mounted = demo.mounted.filter((d) => d !== s.drive);
       return structuredClone(stripRuntime(demo));
     },
-    open_drive: async () => {},
     set_autostart: async ({ enabled }) => { demo.autostart = enabled; return enabled; },
-    install_deps: async () => { demo.deps = { winfsp: true, sshfs: true, sshfsPath: "demo" }; return null; },
+    install_deps: async () => { demo.deps = { winfsp: true, sshfs: true }; return null; },
     hide_window: async () => {},
     quit_app: async () => {}
   };
   const api = (cmd, args) => (isTauri ? invoke(cmd, args) : mockApi[cmd](args || {}));
-  function stripRuntime(d) { return { servers: d.servers, usedDrives: d.usedDrives, deps: d.deps, autostart: d.autostart }; }
+  function stripRuntime(d) { return { servers: d.servers, usedDrives: d.usedDrives, mountedDrives: d.mounted, deps: d.deps, autostart: d.autostart }; }
 
   /* ---------------- Zustand ---------------- */
   const state = {
-    servers: [], usedDrives: [], deps: { winfsp: false, sshfs: false },
+    servers: [], usedDrives: [], mounted: [], deps: { winfsp: false, sshfs: false },
     autostart: false, busy: new Set(), errors: new Map(),
     confirmId: null, editing: null, view: "main"
   };
@@ -336,7 +333,7 @@
 
   /* ---------------- Helfer ---------------- */
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
-  const isOn = (s) => state.usedDrives.includes(s.drive);
+  const isOn = (s) => state.mounted.includes(s.drive);
   const portPart = (s) => (Number(s.port) === 22 ? "" : ":" + esc(s.port));
 
   let toastTimer = null;
@@ -368,6 +365,7 @@
   function apply(b) {
     state.servers = b.servers || [];
     state.usedDrives = (b.usedDrives || []).map((d) => d.toUpperCase());
+    state.mounted = (b.mountedDrives || []).map((d) => d.toUpperCase());
     state.deps = b.deps || state.deps;
     state.autostart = Boolean(b.autostart);
     renderList(); renderManage(); renderBanner(); $("autostartApp").checked = state.autostart;
@@ -397,7 +395,7 @@
   function cardHTML(s) {
     const on = isOn(s), busy = state.busy.has(s.id), error = state.errors.get(s.id);
     const status = on
-      ? `<i></i><span>Connected · 38 ms</span>`
+      ? `<i></i><span>Connected</span>`
       : error
         ? `<i></i><span title="${esc(error)}">${esc(error.split(":")[0])}</span><button class="retry" type="button" data-retry="${esc(s.id)}">Retry</button>`
         : `<i></i><span>Disconnected · ready</span>`;
@@ -416,7 +414,7 @@
             ${busy ? '<span class="spinner"></span>' : ""}
           </button>
         </div>
-        <img class="pet" src="assets/${pet}" alt="" onerror="this.remove()">
+        <img class="pet" src="assets/${pet}" alt="">
       </article>`;
   }
 
@@ -480,12 +478,9 @@
     $("fPort").value = s.port || 22;
     $("fUser").value = s.user || "";
     $("fAuth").value = s.auth || "password";
-    $("fKey").value = s.keyPath || "";
     $("fRemote").value = s.remote || "";
     $("fDrive").innerHTML = driveOptions(s.drive);
     $("fDrive").value = s.drive || firstFreeDrive();
-    $("fAutostart").checked = Boolean(s.autostart);
-    $("fReadonly").checked = Boolean(s.readonly);
     $("fSecret").value = "";
     $("formError").className = "form-error";
     authChanged();
@@ -510,11 +505,7 @@
 
   function authChanged() {
     const auth = $("fAuth").value;
-    const isKey = auth === "key";
-    $("keyWrap").hidden = !isKey;
-    $("secretWrap").hidden = isKey;
-    $("secretLabel").textContent = "Password";
-    $("fKey").required = false;
+    $("secretWrap").hidden = auth === "key";
   }
 
   async function saveForm(event) {
@@ -527,11 +518,8 @@
       port: Number($("fPort").value) || 22,
       user: $("fUser").value.trim(),
       auth,
-      keyPath: auth === "key" ? $("fKey").value.trim() : "",
       remote: $("fRemote").value.trim(),
-      drive: $("fDrive").value,
-      readonly: $("fReadonly").checked,
-      autostart: $("fAutostart").checked
+      drive: $("fDrive").value
     };
     if (!server.host || !server.user) {
       const err = $("formError");
@@ -615,6 +603,10 @@
   });
 
   $("btnQuit").addEventListener("click", () => api("quit_app"));
+
+  window.addEventListener("focus", () => {
+    if (!state.busy.size) api("bootstrap").then(apply).catch(() => {});
+  });
 
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;

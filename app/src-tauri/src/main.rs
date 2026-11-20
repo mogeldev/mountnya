@@ -3,7 +3,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -35,15 +37,9 @@ struct Server {
     #[serde(default = "default_auth")]
     auth: String,
     #[serde(default)]
-    key_path: String,
-    #[serde(default)]
     remote: String,
     #[serde(default)]
     drive: String,
-    #[serde(default)]
-    readonly: bool,
-    #[serde(default)]
-    autostart: bool,
 }
 
 fn default_port() -> u16 {
@@ -59,7 +55,6 @@ fn default_auth() -> String {
 struct Deps {
     winfsp: bool,
     sshfs: bool,
-    sshfs_path: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -67,6 +62,7 @@ struct Deps {
 struct Bootstrap {
     servers: Vec<Server>,
     used_drives: Vec<String>,
+    mounted_drives: Vec<String>,
     deps: Deps,
     autostart: bool,
 }
@@ -81,10 +77,23 @@ struct AppState {
 /* ------------------------------------------------------------------ */
 
 fn load_servers(path: &Path) -> Vec<Server> {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Vec<Server>>(&raw).ok())
-        .unwrap_or_default()
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_else(|_| {
+        // Keep the unreadable file so the next save cannot destroy it.
+        let _ = fs::rename(path, path.with_extension("json.bad"));
+        Vec::new()
+    })
+}
+
+fn new_id() -> String {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    format!("s{ms}-{}", COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
 fn persist(state: &AppState, servers: &[Server]) -> Result<(), String> {
@@ -92,7 +101,11 @@ fn persist(state: &AppState, servers: &[Server]) -> Result<(), String> {
     if let Some(parent) = state.config_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::write(&state.config_path, raw).map_err(|e| format!("Saving configuration: {e}"))
+    // Write to a temp file first so a crash cannot leave a truncated config.
+    let tmp = state.config_path.with_extension("json.tmp");
+    fs::write(&tmp, raw)
+        .and_then(|_| fs::rename(&tmp, &state.config_path))
+        .map_err(|e| format!("Saving configuration: {e}"))
 }
 
 /* ------------------------------------------------------------------ */
@@ -146,13 +159,9 @@ fn winfsp_installed() -> bool {
 }
 
 fn deps() -> Deps {
-    let path = sshfs_win();
     Deps {
         winfsp: winfsp_installed(),
-        sshfs: path.is_some(),
-        sshfs_path: path
-            .map(|p| p.display().to_string())
-            .unwrap_or_default(),
+        sshfs: sshfs_win().is_some(),
     }
 }
 
@@ -232,6 +241,28 @@ fn unc_for(server: &Server) -> String {
     }
 }
 
+/// Drive letters in `net use` output that point at `\\sshfs...`. Parsed by
+/// position, not by words, so it works on any Windows language.
+fn sshfs_letters(net_use: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in net_use.lines() {
+        let mut toks = line.split_whitespace();
+        while let Some(t) = toks.next() {
+            if t.len() == 2 && t.ends_with(':') && t.as_bytes()[0].is_ascii_alphabetic() {
+                if toks.next().is_some_and(|r| r.to_lowercase().starts_with(r"\\sshfs")) {
+                    out.push(t[..1].to_uppercase());
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn mounted_drives() -> Vec<String> {
+    run_net(&["use"]).map(|o| sshfs_letters(&o)).unwrap_or_default()
+}
+
 /* ------------------------------------------------------------------ */
 /* Window and tray                                                    */
 /* ------------------------------------------------------------------ */
@@ -278,8 +309,8 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let sep = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&open, &sep, &quit])?;
 
-    let mut builder = TrayIconBuilder::with_id("steg-tray")
-        .tooltip("MountNya — SSH-Laufwerke")
+    let mut builder = TrayIconBuilder::with_id("mountnya-tray")
+        .tooltip("MountNya — SSH drives")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -325,22 +356,20 @@ fn snapshot(app: &AppHandle, state: &AppState) -> Bootstrap {
     Bootstrap {
         servers: state.servers.lock().map(|s| s.clone()).unwrap_or_default(),
         used_drives: used_drives(),
+        mounted_drives: mounted_drives(),
         deps: deps(),
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
     }
 }
 
-#[tauri::command]
+// `(async)` runs these on a worker thread; plain commands run on the UI thread
+// and would freeze the window while `net use` waits on an unreachable host.
+#[tauri::command(async)]
 fn bootstrap(app: AppHandle, state: State<'_, AppState>) -> Bootstrap {
     snapshot(&app, &state)
 }
 
-#[tauri::command]
-fn refresh(app: AppHandle, state: State<'_, AppState>) -> Bootstrap {
-    snapshot(&app, &state)
-}
-
-#[tauri::command]
+#[tauri::command(async)]
 fn save_server(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -359,6 +388,9 @@ fn save_server(
         .trim()
         .trim_end_matches(':')
         .to_uppercase();
+    if server.drive.len() != 1 || !server.drive.as_bytes()[0].is_ascii_alphabetic() {
+        return Err("Choose a drive letter.".into());
+    }
     if server.port == 0 {
         server.port = 22;
     }
@@ -366,11 +398,7 @@ fn save_server(
         server.name = format!("{}@{}", server.user, server.host);
     }
     if server.id.trim().is_empty() {
-        server.id = format!(
-            "{}-{}",
-            server.host.replace(['.', ':', '/', '\\', ' '], "-"),
-            server.user
-        );
+        server.id = new_id();
     }
 
     {
@@ -394,7 +422,7 @@ fn save_server(
     Ok(snapshot(&app, &state))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_server(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -403,7 +431,7 @@ fn delete_server(
     {
         let mut list = state.servers.lock().map_err(|e| e.to_string())?;
         if let Some(server) = list.iter().find(|s| s.id == id).cloned() {
-            if !server.drive.is_empty() && drive_in_use(&server.drive) {
+            if mounted_drives().contains(&server.drive) {
                 let _ = run_net(&[
                     "use",
                     &format!("{}:", server.drive),
@@ -419,7 +447,7 @@ fn delete_server(
     Ok(snapshot(&app, &state))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn mount_server(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -451,15 +479,11 @@ fn mount_server(
 
     if server.auth == "password" {
         if let Some(secret) = cred_get(&server.id) {
+            // Same entry `cmdkey /add` would create, without the password
+            // ever appearing on a command line.
             let target = format!(r"\\sshfs\{}@{}", server.user, server.host);
-            let mut cmd = Command::new("cmdkey");
-            cmd.args([
-                format!("/add:{target}"),
-                format!("/user:{}", server.user),
-                format!("/pass:{secret}"),
-            ]);
-            hide_console(&mut cmd);
-            let _ = cmd.output();
+            let _ = keyring::Entry::new_with_target(&target, CRED_SERVICE, &server.user)
+                .and_then(|e| e.set_password(&secret));
         }
     }
 
@@ -470,7 +494,7 @@ fn mount_server(
     Ok(snapshot(&app, &state))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn unmount_server(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -483,25 +507,11 @@ fn unmount_server(
             .cloned()
             .ok_or_else(|| "Server not found.".to_string())?
     };
-    if !server.drive.is_empty() {
+    if mounted_drives().contains(&server.drive) {
         let drive = format!("{}:", server.drive);
         let _ = run_net(&["use", &drive, "/delete", "/y"]);
     }
     Ok(snapshot(&app, &state))
-}
-
-#[tauri::command]
-fn open_drive(drive: String) -> Result<(), String> {
-    let letter = drive.trim().trim_end_matches(':').to_uppercase();
-    if letter.len() != 1 || !letter.chars().next().unwrap().is_ascii_alphabetic() {
-        return Err("Invalid drive letter.".into());
-    }
-    let path = format!("{letter}:\\");
-    Command::new("explorer")
-        .arg(&path)
-        .spawn()
-        .map_err(|e| format!("Opening Explorer: {e}"))?;
-    Ok(())
 }
 
 #[tauri::command]
@@ -515,7 +525,7 @@ fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
     Ok(manager.is_enabled().unwrap_or(enabled))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn install_deps(app: AppHandle) -> Result<(), String> {
     let base = app.path().resource_dir().map_err(|e| e.to_string())?;
     let mut msis: Vec<PathBuf> = Vec::new();
@@ -555,7 +565,7 @@ fn install_deps(app: AppHandle) -> Result<(), String> {
         hide_console(&mut cmd);
         let status = cmd
             .status()
-            .map_err(|e| format!("Installation starten: {e}"))?;
+            .map_err(|e| format!("Starting installation: {e}"))?;
         if !status.success() {
             return Err(format!(
                 "Installation of {} was cancelled.",
@@ -583,7 +593,6 @@ fn quit_app(app: AppHandle) {
 /* ------------------------------------------------------------------ */
 
 fn main() {
-    eprintln!("[mountnya] main: start");
     tauri::Builder::default()
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -591,19 +600,16 @@ fn main() {
         ))
         .invoke_handler(tauri::generate_handler![
             bootstrap,
-            refresh,
             save_server,
             delete_server,
             mount_server,
             unmount_server,
-            open_drive,
             set_autostart,
             install_deps,
             hide_window,
             quit_app
         ])
         .setup(|app| {
-            eprintln!("[mountnya] setup: config dir");
             // The config directory can be overridden for tests.
             let config_dir = match std::env::var_os("MOUNTNYA_CONFIG_DIR") {
                 Some(dir) => PathBuf::from(dir),
@@ -619,7 +625,6 @@ fn main() {
                     fallback
                 }
             };
-            eprintln!("[mountnya] setup: config {config_dir:?}");
             let config_path = config_dir.join("servers.json");
             let first_run = !config_path.exists();
             let servers = load_servers(&config_path);
@@ -648,9 +653,7 @@ fn main() {
                 }
             };
 
-            eprintln!("[mountnya] setup: tray");
             build_tray(app.handle()).map_err(|e| format!("Tray: {e}"))?;
-            eprintln!("[mountnya] setup: window");
 
             let win = tauri::WebviewWindowBuilder::new(
                 app,
@@ -663,26 +666,17 @@ fn main() {
             .resizable(false)
             .visible(false)
             .always_on_top(true)
-            .transparent(false)
+            .transparent(true)
+            .shadow(false)
             .data_directory(data_dir)
             .build()
-            .map_err(|e| format!("Fenster: {e}"))?;
+            .map_err(|e| format!("Window: {e}"))?;
 
             setup_window(win);
 
             if first_run || empty || std::env::var_os("MOUNTNYA_SHOW_ON_START").is_some() {
-                eprintln!("[mountnya] setup: show window");
                 show_window(app.handle());
-                if let Some(w) = app.get_webview_window("main") {
-                    eprintln!(
-                        "[mountnya] window visible={:?} pos={:?} size={:?}",
-                        w.is_visible(),
-                        w.outer_position(),
-                        w.outer_size()
-                    );
-                }
             }
-            eprintln!("[mountnya] setup: done");
             Ok(())
         })
         .run(tauri::generate_context!())
@@ -701,11 +695,8 @@ mod tests {
             port: 2222,
             user: "u".into(),
             auth: auth.into(),
-            key_path: String::new(),
             remote: remote.into(),
             drive: "W".into(),
-            readonly: false,
-            autostart: false,
         }
     }
 
@@ -736,5 +727,33 @@ mod tests {
             unc_for(&server("key", "projekte/x")),
             r"\\sshfs.k\u@example.com!2222\projekte\x"
         );
+    }
+
+    #[test]
+    fn broken_config_is_kept_not_overwritten() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("test-{}", new_id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("servers.json");
+        fs::write(&path, "{broken").unwrap();
+        assert!(load_servers(&path).is_empty());
+        assert!(!path.exists());
+        assert!(dir.join("servers.json.bad").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ids_are_unique() {
+        assert_ne!(new_id(), new_id());
+    }
+
+    #[test]
+    fn finds_only_sshfs_drives_in_net_use() {
+        let out = "New connections will be remembered.\n\n\
+Status       Local     Remote                    Network\n\
+-------------------------------------------------------------------\n\
+OK           W:        \\\\sshfs.r\\u@example.com!22\\var\\www  Microsoft Windows Network\n\
+OK           Z:        \\\\nas\\share             Microsoft Windows Network\n\
+Nicht verf.  S:        \\\\SSHFS\\u@h!22\\x  Microsoft Windows Network\n";
+        assert_eq!(sshfs_letters(out), vec!["W".to_string(), "S".to_string()]);
     }
 }
