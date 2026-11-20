@@ -477,19 +477,20 @@ fn mount_server(
         return Err("SSHFS-Win is not installed.".into());
     }
 
-    if server.auth == "password" {
-        if let Some(secret) = cred_get(&server.id) {
-            // Same entry `cmdkey /add` would create, without the password
-            // ever appearing on a command line.
-            let target = format!(r"\\sshfs\{}@{}", server.user, server.host);
-            let _ = keyring::Entry::new_with_target(&target, CRED_SERVICE, &server.user)
-                .and_then(|e| e.set_password(&secret));
-        }
-    }
-
     let drive = format!("{}:", server.drive);
     let unc = unc_for(&server);
-    run_net(&["use", &drive, &unc, "/persistent:no"])?;
+    let user_arg = format!("/user:{}", server.user);
+    let secret = if server.auth == "password" { cred_get(&server.id) } else { None };
+    // The password goes straight to `net use`: a stored credential did not match
+    // the port-suffixed server name (`user@host!22`) and failed with error 1223.
+    // It is visible on the command line of net.exe for a moment.
+    let mut args = vec!["use", &drive, &unc];
+    if let Some(secret) = &secret {
+        args.push(secret);
+        args.push(&user_arg);
+    }
+    args.push("/persistent:no");
+    run_net(&args)?;
 
     Ok(snapshot(&app, &state))
 }
