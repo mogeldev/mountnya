@@ -118,9 +118,43 @@ for letter, half in (("Y", yz.crop((0, 0, yz.width // 2, yz.height))), ("Z", yz.
     sq.resize((160, 160), Image.LANCZOS).save(os.path.join(UI, f"drive-{letter}.png"))
 
 # ---------------- App-Icon ----------------
-app_sheet = Image.open(os.path.join(SRC, "iconset-app.png")).convert("RGB")
-icon = cut(app_sheet.crop((370, 40, 680, 350)))
-icon = rounded_alpha(icon.resize((512, 512), Image.LANCZOS), 0.25)
+# The sheet has real alpha. Keep the biggest connected shape (cat head + sparkle),
+# no rounded mask: it would clip the ears. (Cutting the sparkle out by colour
+# bites into the cat, so it stays.)
+app_sheet = Image.open(os.path.join(SRC, "iconset-app.png")).convert("RGBA")
+region = app_sheet.crop((350, 40, 700, 350))
+solid = region.getchannel("A").point(lambda v: 255 if v > 128 else 0)
+small = solid.resize((region.width // 2, region.height // 2), Image.NEAREST).load()
+sw, sh = region.width // 2, region.height // 2
+seen, best = set(), []
+for y0 in range(sh):
+    for x0 in range(sw):
+        if small[x0, y0] and (x0, y0) not in seen:
+            q, comp = collections.deque([(x0, y0)]), []
+            seen.add((x0, y0))
+            while q:
+                cx, cy = q.popleft()
+                comp.append((cx, cy))
+                for nx, ny in ((cx + 1, cy), (cx - 1, cy), (cx, cy + 1), (cx, cy - 1)):
+                    if 0 <= nx < sw and 0 <= ny < sh and small[nx, ny] and (nx, ny) not in seen:
+                        seen.add((nx, ny))
+                        q.append((nx, ny))
+            if len(comp) > len(best):
+                best = comp
+keep = Image.new("L", region.size, 0)
+kp = keep.load()
+for x, y in best:
+    for dx in (0, 1):
+        for dy in (0, 1):
+            kp[x * 2 + dx, y * 2 + dy] = 255
+keep = keep.filter(ImageFilter.MaxFilter(9))  # grow a little so the soft outline edge is kept
+region.putalpha(Image.composite(region.getchannel("A"), Image.new("L", region.size, 0), keep))
+bbox = region.getchannel("A").point(lambda v: 255 if v > 8 else 0).getbbox()
+body = region.crop(bbox)
+edge = int(max(body.size) * 1.08)
+icon = Image.new("RGBA", (edge, edge), (0, 0, 0, 0))
+icon.paste(body, ((edge - body.width) // 2, (edge - body.height) // 2))
+icon = icon.resize((512, 512), Image.LANCZOS)
 icon.save(os.path.join(ICONS, "icon.png"))
 icon.resize((128, 128), Image.LANCZOS).save(os.path.join(ICONS, "128x128.png"))
 icon.resize((32, 32), Image.LANCZOS).save(os.path.join(ICONS, "32x32.png"))

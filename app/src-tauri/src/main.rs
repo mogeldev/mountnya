@@ -224,15 +224,18 @@ fn run_net(args: &[&str]) -> Result<String, String> {
 fn unc_for(server: &Server) -> String {
     let remote = server.remote.trim();
     let key = server.auth == "key";
-    let (prefix, rest) = if remote.starts_with('/') {
-        (
-            if key { "sshfs.kr" } else { "sshfs.r" },
-            remote.trim_start_matches('/'),
-        )
-    } else {
-        (if key { "sshfs.k" } else { "sshfs" }, remote)
+    // "" and "~..." are relative to the home directory, "/..." to the server root.
+    let (home, rest) = match remote.strip_prefix('~') {
+        Some(r) => (true, r),
+        None => (!remote.starts_with('/'), remote),
     };
-    let path = rest.replace('/', "\\");
+    let prefix = match (home, key) {
+        (true, false) => "sshfs",
+        (true, true) => "sshfs.k",
+        (false, false) => "sshfs.r",
+        (false, true) => "sshfs.kr",
+    };
+    let path = rest.trim_matches('/').replace('/', "\\");
     let host = format!("{}@{}!{}", server.user, server.host, server.port);
     if path.is_empty() {
         format!(r"\\{prefix}\{host}")
@@ -720,6 +723,14 @@ mod tests {
             unc_for(&server("key", "/srv")),
             r"\\sshfs.kr\u@example.com!2222\srv"
         );
+    }
+
+    #[test]
+    fn unc_root_and_home_shortcuts() {
+        assert_eq!(unc_for(&server("password", "/")), r"\\sshfs.r\u@example.com!2222");
+        assert_eq!(unc_for(&server("key", "/")), r"\\sshfs.kr\u@example.com!2222");
+        assert_eq!(unc_for(&server("password", "~")), r"\\sshfs\u@example.com!2222");
+        assert_eq!(unc_for(&server("password", "~/docs/")), r"\\sshfs\u@example.com!2222\docs");
     }
 
     #[test]
