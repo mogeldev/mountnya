@@ -1,0 +1,19 @@
+# Build-Artefakte
+app/src-tauri/target/
+app/node_modules/
+app/MountNya_*.exe
+app/*.log
+app/run.*.txt
+
+# Lokale Testdaten
+app/.test-config/
+app/.wv2*/
+app/ui-preview.png
+assets/source/_*.png
+
+# Fremd-Installer: werden mit app/scripts/fetch-deps.ps1 geladen
+app/src-tauri/deps/*.msi
+
+# Windows
+Thumbs.db
+desktop.ini

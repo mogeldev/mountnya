@@ -1,0 +1,638 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SSH Laufwerke</title>
+<style>
+  :root{
+    --ink:#3c3f5b; --ink-2:#5b5f7d; --muted:#8b90ad; --line:rgba(120,120,170,.14);
+    --accent:#8b7cf6; --ok:#2f9e6b; --err:#d9645f;
+    --shell:#f3f1ff; --shadow:0 24px 60px rgba(76,66,140,.28), 0 3px 10px rgba(76,66,140,.14);
+    --font:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
+  }
+  *{box-sizing:border-box}
+  [hidden]{display:none !important}
+  html,body{margin:0;height:100%;background:transparent}
+  body{
+    font-family:var(--font);color:var(--ink);font-size:13px;line-height:1.4;
+    -webkit-font-smoothing:antialiased;overflow:hidden;
+  }
+  button{font:inherit;color:inherit}
+  .shell{
+    position:absolute;inset:8px;display:flex;flex-direction:column;
+    border-radius:22px;overflow:hidden;
+    background:
+      radial-gradient(90% 40% at 85% -8%, rgba(120,110,210,.35), transparent 70%),
+      linear-gradient(180deg,#2b2d4c 0%,#1f2040 55%,#1a1b35 100%);
+    border:1px solid rgba(255,255,255,.14);
+    box-shadow:var(--shadow);
+  }
+  .shell::before{
+    content:"";position:absolute;inset:0;pointer-events:none;
+    background:radial-gradient(60% 30% at 50% 102%, rgba(160,150,255,.10), transparent 70%);
+  }
+
+  /* ---------- Header ---------- */
+  .top{position:relative;display:flex;align-items:center;gap:11px;padding:15px 16px 10px}
+  .app-mark{width:38px;height:38px;border-radius:12px;flex:none;
+    background:linear-gradient(150deg,#b9a6ff,#8f7bf3);display:grid;place-items:center;
+    color:#fff;box-shadow:0 6px 14px rgba(124,102,230,.35), inset 0 1px 0 rgba(255,255,255,.5)}
+  .app-mark svg{width:21px;height:21px}
+  .titles{flex:1;min-width:0}
+  .titles h1{margin:0;font-size:16.5px;font-weight:800;letter-spacing:-.2px;color:#fff}
+  .titles p{margin:1px 0 0;font-size:11px;color:#b4b8dc;font-variant-numeric:tabular-nums}
+  .icon-btn{position:relative;z-index:2;width:32px;height:32px;border:0;border-radius:10px;background:transparent;color:#7d81a3;
+    display:grid;place-items:center;transition:background .15s,color .15s}
+  .icon-btn:hover{background:rgba(255,255,255,.7);color:#5a5e80}
+  .top .icon-btn{color:#c9ccee}.top .icon-btn:hover{background:rgba(255,255,255,.12);color:#fff}
+  .icon-btn svg{width:18px;height:18px}
+  .header-pet{position:absolute;right:52px;top:-6px;width:76px;height:76px;object-fit:contain;pointer-events:none;z-index:1;filter:drop-shadow(0 8px 14px rgba(120,100,180,.16))}
+
+  /* ---------- Banner ---------- */
+  .banner{display:flex;align-items:center;gap:8px;margin:2px 14px 8px;padding:8px 10px;
+    border-radius:12px;background:rgba(255,255,255,.75);border:1px solid rgba(185,166,255,.45);
+    font-size:11.5px;color:#5d5480}
+  .banner span{flex:1}
+  .banner button{border:0;border-radius:8px;padding:5px 9px;background:#8b7cf6;color:#fff;font-size:11px;font-weight:700}
+
+  /* ---------- List ---------- */
+  .list{flex:1;min-height:0;overflow-y:auto;padding:2px 12px 8px;display:flex;flex-direction:column;gap:9px}
+  .list::-webkit-scrollbar{width:6px}
+  .list::-webkit-scrollbar-thumb{background:rgba(130,130,180,.25);border-radius:99px}
+
+  .card{position:relative;display:grid;grid-template-columns:58px minmax(0,1fr) auto;align-items:center;
+    gap:14px;padding:13px 16px 13px 14px;min-height:98px;border-radius:20px;border:2px solid #a9c6ff;
+    background:linear-gradient(135deg,#e6edff,#e3f1ff);color:#2e3150;
+    box-shadow:0 0 16px rgba(120,170,255,.45), inset 0 1px 0 rgba(255,255,255,.9);
+    transition:transform .12s, box-shadow .12s, background .2s}
+  .card:hover{transform:translateY(-1px)}
+  .card.is-off{background:linear-gradient(135deg,#dcdde8,#d2d3e0);border-color:rgba(255,255,255,.55);box-shadow:inset 0 1px 0 rgba(255,255,255,.7)}
+  .card.is-err{background:linear-gradient(135deg,#fddde2,#fbd2d9);border-color:#ff9db0;box-shadow:0 0 16px rgba(255,120,150,.4), inset 0 1px 0 rgba(255,255,255,.9)}
+  .card.busy{opacity:.72;pointer-events:none}
+
+  .tile{width:58px;height:58px;flex:none}
+  .tile img{width:100%;height:100%;object-fit:contain;filter:drop-shadow(0 3px 5px rgba(60,50,120,.25))}
+  .manage-row .tile{width:38px;height:38px;margin:0}
+
+  .body{min-width:0;padding-right:22px}
+  .body h2{margin:0;font-size:16px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .meta{margin:2px 0 0;font-size:11.5px;color:#4f5372;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .status{display:flex;align-items:center;gap:6px;margin-top:4px;font-size:11px;color:#7a7e9c;font-variant-numeric:tabular-nums}
+  .status i{width:7px;height:7px;border-radius:50%;background:#9a9db8;flex:none}
+  .status span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .card.is-on .status{color:var(--ok)}
+  .card.is-on .status i{background:#35c48a;box-shadow:0 0 0 3px rgba(53,196,138,.16)}
+  .card.is-err .status{color:var(--err)}
+  .card.is-err .status i{background:#ef7b76;box-shadow:0 0 0 3px rgba(239,123,118,.16)}
+  .retry{flex:none;padding:1px 9px;border:0;border-radius:8px;background:rgba(255,120,145,.28);color:#c4435f;font-size:10.5px;font-weight:600;
+    cursor:pointer}
+
+  .side{display:flex;align-items:center}
+  .toggle{position:relative;width:46px;height:26px;padding:0;border:0;border-radius:99px;
+    background:#b9bccf;transition:background .18s;cursor:pointer;flex:none}
+  .card.is-err .toggle{background:#ffc3cd}
+  .toggle::after{content:"";position:absolute;top:3px;left:3px;width:20px;height:20px;border-radius:50%;
+    background:#fff;box-shadow:0 2px 5px rgba(80,70,140,.25);transition:transform .18s}
+  .toggle[aria-checked="true"]{background:#2fb872}
+  .toggle[aria-checked="true"]::after{transform:translateX(20px)}
+  .toggle:disabled{cursor:progress;opacity:.75}
+  .toggle:focus-visible,.icon-btn:focus-visible,.foot-link:focus-visible,.btn:focus-visible,.retry:focus-visible{
+    outline:2px solid rgba(139,124,246,.75);outline-offset:2px}
+  .spinner{width:13px;height:13px;border-radius:50%;border:2px solid rgba(255,255,255,.55);
+    border-top-color:#fff;animation:spin .7s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .pet{position:absolute;right:70px;bottom:3px;width:40px;height:40px;object-fit:contain;pointer-events:none;filter:drop-shadow(0 6px 10px rgba(120,100,180,.16))}
+
+  .empty{margin:8px 4px;padding:26px 18px;border-radius:18px;text-align:center;color:var(--muted);
+    background:rgba(255,255,255,.6);border:1px dashed rgba(140,130,200,.35);font-size:12px}
+  .empty button{margin-top:10px;border:0;border-radius:10px;padding:8px 12px;background:#8b7cf6;color:#fff;font-weight:700;font-size:12px}
+
+  /* ---------- Footer ---------- */
+  .foot{padding:6px 12px 9px;border-top:1px solid rgba(255,255,255,.1);background:rgba(0,0,0,.12)}
+  .foot-link{width:100%;height:31px;display:flex;align-items:center;gap:9px;padding:0 8px;border:0;border-radius:9px;
+    background:transparent;color:#dfe1f5;font-size:13px;font-weight:500;text-align:left;transition:background .15s}
+  .foot-link:hover{background:rgba(255,255,255,.08)}
+  .foot-link svg{width:16px;height:16px;color:#a9acd0;flex:none}
+  .foot-link .chev{margin-left:auto;width:13px;height:13px;color:#a9acd0}
+  .build{margin:5px 8px 0;font-size:10.5px;color:#8a8db3;letter-spacing:.15px}
+
+  /* ---------- Manage ---------- */
+  .view{position:absolute;inset:0;display:flex;flex-direction:column;background:linear-gradient(180deg,#f4f6ff,#fbf7ff 60%,#fff6fb);
+    transform:translateX(100%);transition:transform .22s ease;z-index:5}
+  .view.open{transform:none}
+  .view-head{display:flex;align-items:center;gap:9px;padding:14px 14px 10px}
+  .view-head h2{margin:0;font-size:15.5px;font-weight:800;letter-spacing:-.2px}
+  .view-head .count{margin-left:2px;font-size:10.5px;color:var(--muted);font-weight:600}
+  .view-body{flex:1;min-height:0;overflow-y:auto;padding:2px 12px 14px}
+  .manage-row{display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:14px;
+    background:rgba(255,255,255,.66);border:1px solid rgba(255,255,255,.85);margin-bottom:7px}
+  .manage-name{flex:1;min-width:0;font-size:12.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .manage-name small{display:block;font-weight:500;font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .mini{width:28px;height:28px;border:0;border-radius:8px;background:transparent;color:#8b8fb0;display:grid;place-items:center}
+  .mini:hover{background:rgba(255,255,255,.9);color:#5d6183}
+  .mini svg{width:15px;height:15px}
+  .mini.danger:hover{color:#d9645f}
+  .confirm{display:flex;align-items:center;gap:6px;font-size:10.5px;color:#c4566f}
+  .confirm button{border:0;border-radius:7px;padding:4px 8px;font-size:10.5px;font-weight:700;background:#f7dfe3;color:#b84a55}
+  .confirm button.yes{background:#e8545f;color:#fff}
+
+  .add-btn{width:100%;height:38px;margin:6px 0 10px;border:1px dashed rgba(139,124,246,.5);border-radius:12px;
+    background:rgba(139,124,246,.08);color:#6f60d8;font-weight:700;font-size:12px;display:flex;align-items:center;justify-content:center;gap:6px}
+  .add-btn:hover{background:rgba(139,124,246,.14)}
+  .add-btn svg{width:14px;height:14px}
+
+  .form{display:none;padding:11px;border-radius:16px;background:rgba(255,255,255,.78);border:1px solid rgba(255,255,255,.95);
+    box-shadow:0 10px 24px rgba(120,110,190,.12);margin-bottom:10px}
+  .form.open{display:block}
+  .form h3{margin:0 0 9px;font-size:12.5px;font-weight:800}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .grid .full{grid-column:1/-1}
+  .field{display:flex;flex-direction:column;gap:3px;min-width:0}
+  .field label{font-size:10px;font-weight:700;color:#8b8fb0;letter-spacing:.02em}
+  .field input,.field select{height:30px;padding:0 8px;border:1px solid rgba(140,130,200,.28);border-radius:9px;
+    background:rgba(255,255,255,.9);color:var(--ink);font:inherit;font-size:12px;min-width:0;outline:none}
+  .field input:focus,.field select:focus{border-color:rgba(139,124,246,.75);box-shadow:0 0 0 3px rgba(139,124,246,.16)}
+  .check{display:flex;align-items:center;gap:7px;margin-top:7px;font-size:11.5px;color:#5d6183}
+  .check input{width:15px;height:15px;accent-color:#8b7cf6}
+  .form-actions{display:flex;gap:7px;margin-top:11px}
+  .btn{height:34px;padding:0 13px;border:0;border-radius:10px;font-size:12px;font-weight:700}
+  .btn.primary{flex:1;background:linear-gradient(135deg,#9a8bfa,#7c6cf0);color:#fff;box-shadow:0 6px 14px rgba(124,108,240,.32)}
+  .btn.ghost{background:rgba(140,130,200,.12);color:#6b6f92}
+  .form-error{display:none;margin:8px 0 0;font-size:10.5px;color:#c4566f}
+  .form-error.show{display:block}
+
+  /* ---------- Toast ---------- */
+  .toast{position:absolute;left:14px;right:14px;bottom:14px;z-index:20;padding:9px 11px;border-radius:12px;
+    background:rgba(52,55,84,.94);color:#fff;font-size:11.5px;box-shadow:0 12px 26px rgba(40,35,80,.35);
+    opacity:0;transform:translateY(8px);transition:opacity .18s,transform .18s;pointer-events:none}
+  .toast.show{opacity:1;transform:none}
+  .toast.err{background:rgba(176,66,74,.96)}
+  .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+</style>
+</head>
+<body>
+<div class="shell" id="shell">
+  <header class="top">
+    <div class="app-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none"><rect x="3" y="4.5" width="18" height="15" rx="4" stroke="currentColor" stroke-width="1.9"/><path d="m7.6 9.4 3 3-3 3M13 15.2h3.6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </div>
+    <div class="titles">
+      <h1>SSH Laufwerke</h1>
+      <p id="summary">–</p>
+    </div>
+    <button class="icon-btn" id="btnManageTop" aria-label="Manage servers" title="Manage servers">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="3.1"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>
+      </svg>
+    </button>
+    <img class="header-pet" src="assets/mascot-header.png" alt="" onerror="this.remove()">
+  </header>
+
+  <div class="banner" id="depsBanner" hidden>
+    <span>WinFsp/SSHFS-Win is missing on this PC.</span>
+    <button type="button" id="btnInstallDeps">Install</button>
+  </div>
+
+  <main class="list" id="list" aria-label="Servers"></main>
+
+  <footer class="foot">
+    <button type="button" class="foot-link" id="btnManage">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg>
+      Manage servers
+      <svg class="chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
+    </button>
+    <button type="button" class="foot-link" id="btnQuit">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M6.3 6.6a8 8 0 1 0 11.4 0"/></svg>
+      Quit
+    </button>
+    <p class="build">sshfs-win 3.7 · WinFsp 2.0</p>
+  </footer>
+
+  <!-- Verwalten -->
+  <section class="view" id="manageView" hidden aria-label="Manage servers">
+    <div class="view-head">
+      <button type="button" class="icon-btn" id="btnBack" aria-label="Back">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 6-6 6 6 6"/></svg>
+      </button>
+      <h2>Servers</h2>
+      <span class="count" id="manageCount"></span>
+    </div>
+    <div class="view-body">
+      <div id="manageList"></div>
+      <button type="button" class="add-btn" id="btnAdd">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        New server
+      </button>
+
+      <form class="form" id="form" novalidate>
+        <h3 id="formTitle">New server</h3>
+        <div class="grid">
+          <div class="field"><label for="fName">Name</label><input id="fName" autocomplete="off" placeholder="Hetzner Web"></div>
+          <div class="field"><label for="fHost">Host</label><input id="fHost" autocomplete="off" placeholder="web01.example.com" spellcheck="false"></div>
+          <div class="field"><label for="fPort">Port</label><input id="fPort" type="number" min="1" max="65535" value="22" inputmode="numeric"></div>
+          <div class="field"><label for="fUser">User</label><input id="fUser" autocomplete="username" placeholder="root" spellcheck="false"></div>
+          <div class="field"><label for="fAuth">Authentication</label>
+            <select id="fAuth">
+              <option value="password">Password</option>
+              <option value="key">Key file</option>
+              <option value="agent">SSH agent</option>
+            </select>
+          </div>
+          <div class="field"><label for="fDrive">Drive</label><select id="fDrive"></select></div>
+          <div class="field full" id="secretWrap"><label for="fSecret" id="secretLabel">Password</label><input id="fSecret" type="password" autocomplete="new-password" placeholder="stored in Windows Credential Manager"></div>
+          <div class="field full" id="keyWrap" hidden><label for="fKey">Key file</label><input id="fKey" autocomplete="off" placeholder="C:\Users\du\.ssh\id_ed25519" spellcheck="false"></div>
+          <div class="field full"><label for="fRemote">Remote path</label><input id="fRemote" autocomplete="off" placeholder="/var/www" spellcheck="false"></div>
+        </div>
+        <label class="check"><input type="checkbox" id="fAutostart"> Connect automatically at sign-in</label>
+        <label class="check"><input type="checkbox" id="fReadonly"> Mount read-only</label>
+        <p class="form-error" id="formError" role="alert"></p>
+        <div class="form-actions">
+          <button type="button" class="btn ghost" id="btnCancel">Cancel</button>
+          <button type="submit" class="btn primary" id="btnSave">Save</button>
+        </div>
+      </form>
+
+      <label class="check" style="margin:8px 2px 14px"><input type="checkbox" id="autostartApp"> Start MountNya at sign-in</label>
+    </div>
+  </section>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <p class="sr" id="sr" role="status" aria-live="polite"></p>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  /* ---------------- Umgebung ---------------- */
+  const T = window.__TAURI__;
+  const isTauri = Boolean(T && T.core);
+  const invoke = (cmd, args) => T.core.invoke(cmd, args);
+
+  /* ---------------- Demo-Daten (Browser) ---------------- */
+  const DEMO = {
+    servers: [
+      { id: "hetzner-web", name: "Hetzner Web", host: "web01.hetzner.de", port: 22, user: "root",
+        auth: "key", keyPath: "~/.ssh/id_ed25519", remote: "/var/www", drive: "W", readonly: false, autostart: true },
+      { id: "nas-zuhause", name: "NAS Zuhause", host: "192.168.1.20", port: 22, user: "admin",
+        auth: "password", keyPath: "", remote: "/volume1", drive: "N", readonly: false, autostart: false },
+      { id: "dev-box", name: "Dev Box", host: "devbox.local", port: 2222, user: "dev",
+        auth: "key", keyPath: "~/.ssh/id_ed25519", remote: "/home/dev", drive: "S", readonly: false, autostart: true },
+      { id: "backup", name: "Backup", host: "backup.example.com", port: 22, user: "backup",
+        auth: "key", keyPath: "~/.ssh/id_ed25519", remote: "/srv/backup", drive: "B", readonly: true, autostart: false }
+    ],
+    usedDrives: ["C", "D", "W", "S"],
+    deps: { winfsp: true, sshfs: true, sshfsPath: "C:\\Program Files\\SSHFS-Win\\bin\\sshfs-win.exe" },
+    autostart: true
+  };
+  let demo = structuredClone(DEMO);
+  let demoTimer = null;
+
+  const mockApi = {
+    bootstrap: async () => structuredClone(stripRuntime(demo)),
+    save_server: async ({ server }) => {
+      const list = demo.servers;
+      const i = list.findIndex((s) => s.id === server.id);
+      if (i >= 0) list[i] = server; else list.push(server);
+      return structuredClone(stripRuntime(demo));
+    },
+    delete_server: async ({ id }) => {
+      demo.servers = demo.servers.filter((s) => s.id !== id);
+      demo.usedDrives = demo.usedDrives.filter((d) => !(demo.servers.some((s) => s.drive === d)));
+      return structuredClone(stripRuntime(demo));
+    },
+    mount_server: async ({ id }) => {
+      const s = demo.servers.find((x) => x.id === id);
+      await new Promise((r) => setTimeout(r, 700));
+      if (s.host.includes("backup")) throw "Host unreachable: " + s.host;
+      if (!demo.usedDrives.includes(s.drive)) demo.usedDrives.push(s.drive);
+      return structuredClone(stripRuntime(demo));
+    },
+    unmount_server: async ({ id }) => {
+      const s = demo.servers.find((x) => x.id === id);
+      await new Promise((r) => setTimeout(r, 350));
+      demo.usedDrives = demo.usedDrives.filter((d) => d !== s.drive);
+      return structuredClone(stripRuntime(demo));
+    },
+    open_drive: async () => {},
+    set_autostart: async ({ enabled }) => { demo.autostart = enabled; return enabled; },
+    install_deps: async () => { demo.deps = { winfsp: true, sshfs: true, sshfsPath: "demo" }; return null; },
+    hide_window: async () => {},
+    quit_app: async () => {}
+  };
+  const api = (cmd, args) => (isTauri ? invoke(cmd, args) : mockApi[cmd](args || {}));
+  function stripRuntime(d) { return { servers: d.servers, usedDrives: d.usedDrives, deps: d.deps, autostart: d.autostart }; }
+
+  /* ---------------- Zustand ---------------- */
+  const state = {
+    servers: [], usedDrives: [], deps: { winfsp: false, sshfs: false },
+    autostart: false, busy: new Set(), errors: new Map(),
+    confirmId: null, editing: null, view: "main"
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const listEl = $("list"), summaryEl = $("summary"), toastEl = $("toast"), srEl = $("sr");
+
+  /* ---------------- Helfer ---------------- */
+  const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+  const isOn = (s) => state.usedDrives.includes(s.drive);
+  const portPart = (s) => (Number(s.port) === 22 ? "" : ":" + esc(s.port));
+
+  let toastTimer = null;
+  function toast(msg, kind) {
+    toastEl.textContent = msg;
+    toastEl.className = "toast show" + (kind === "err" ? " err" : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toastEl.className = "toast"; }, 4200);
+    srEl.textContent = msg;
+  }
+
+  async function call(cmd, args, opts = {}) {
+    try {
+      const res = await api(cmd, args);
+      if (res && res.servers) apply(res);
+      if (opts.busyId) state.errors.delete(opts.busyId);
+      return res;
+    } catch (err) {
+      const msg = typeof err === "string" ? err : (err && err.message) || String(err);
+      if (opts.busyId) state.errors.set(opts.busyId, msg);
+      toast(msg, "err");
+      if (opts.throwOnError) throw err;
+      return null;
+    } finally {
+      if (opts.busyId) { state.busy.delete(opts.busyId); renderList(); if (state.view === "manage") renderManage(); }
+    }
+  }
+
+  function apply(b) {
+    state.servers = b.servers || [];
+    state.usedDrives = (b.usedDrives || []).map((d) => d.toUpperCase());
+    state.deps = b.deps || state.deps;
+    state.autostart = Boolean(b.autostart);
+    renderList(); renderManage(); renderBanner(); $("autostartApp").checked = state.autostart;
+  }
+
+  /* ---------------- Rendern ---------------- */
+  function renderBanner() {
+    const missing = !state.deps.winfsp || !state.deps.sshfs;
+    $("depsBanner").hidden = !missing;
+  }
+
+  function renderList() {
+    const on = state.servers.filter(isOn).length;
+    summaryEl.textContent = state.servers.length
+      ? `${on} of ${state.servers.length} connected 💖`
+      : "No servers yet";
+
+    if (!state.servers.length) {
+      listEl.innerHTML = `<div class="empty"><p>No server set up yet.</p>
+        <button type="button" data-empty-add>Add your first server</button></div>`;
+      return;
+    }
+
+    listEl.innerHTML = state.servers.map((s) => cardHTML(s)).join("");
+  }
+
+  function cardHTML(s) {
+    const on = isOn(s), busy = state.busy.has(s.id), error = state.errors.get(s.id);
+    const status = on
+      ? `<i></i><span>Connected · 38 ms</span>`
+      : error
+        ? `<i></i><span title="${esc(error)}">${esc(error.split(":")[0])}</span><button class="retry" type="button" data-retry="${esc(s.id)}">Retry</button>`
+        : `<i></i><span>Disconnected · ready</span>`;
+    const pet = on ? "mascot-happy.png" : error ? "mascot-worried.png" : "mascot-sleepy.png";
+    return `
+      <article class="card ${on ? "is-on" : error ? "is-err" : "is-off"}${busy ? " busy" : ""}" data-id="${esc(s.id)}">
+        <span class="tile"><img src="assets/drive-${esc(s.drive)}.png" alt="${esc(s.drive)}:"></span>
+        <div class="body">
+          <h2>${esc(s.name)}</h2>
+          <p class="meta">${esc(s.user)}@${esc(s.host)}${portPart(s)} · ${esc(s.remote || "~")}</p>
+          <p class="status">${status}</p>
+        </div>
+        <div class="side">
+          <button class="toggle" type="button" role="switch" aria-checked="${on}" data-toggle="${esc(s.id)}"
+            aria-label="${esc(s.name)} ${on ? "trennen" : "verbinden"}" ${busy ? "disabled" : ""}>
+            ${busy ? '<span class="spinner"></span>' : ""}
+          </button>
+        </div>
+        <img class="pet" src="assets/${pet}" alt="" onerror="this.remove()">
+      </article>`;
+  }
+
+  function renderManage() {
+    $("manageCount").textContent = state.servers.length ? `${state.servers.length}` : "";
+    const rows = state.servers.map((s) => {
+      const confirming = state.confirmId === s.id;
+      return `
+        <div class="manage-row" data-id="${esc(s.id)}">
+          <span class="tile"><img src="assets/drive-${esc(s.drive)}.png" alt="${esc(s.drive)}:"></span>
+          <div class="manage-name">${esc(s.name)}<small>${esc(s.user)}@${esc(s.host)}${portPart(s)}</small></div>
+          ${confirming
+            ? `<span class="confirm">Delete?<button type="button" class="yes" data-confirm="${esc(s.id)}">Yes</button><button type="button" data-cancel="${esc(s.id)}">No</button></span>`
+            : `<button class="mini" type="button" data-edit="${esc(s.id)}" aria-label="Edit ${esc(s.name)}">
+                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4l10-10-4-4L4 16v4Z"/><path d="m13.5 6.5 4 4"/></svg>
+               </button>
+               <button class="mini danger" type="button" data-delete="${esc(s.id)}" aria-label="Delete ${esc(s.name)}">
+                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M9 7V5h6v2M6 7l1 13h10l1-13"/><path d="M10 11v6M14 11v6"/></svg>
+               </button>`}
+        </div>`;
+    }).join("");
+    $("manageList").innerHTML = rows || `<div class="empty">No servers yet.</div>`;
+  }
+
+  /* ---------------- Aktionen ---------------- */
+  async function toggleServer(id) {
+    const s = state.servers.find((x) => x.id === id);
+    if (!s || state.busy.has(id)) return;
+    state.busy.add(id); renderList();
+    await call(isOn(s) ? "unmount_server" : "mount_server", { id }, { busyId: id });
+  }
+
+  function openManage() {
+    state.view = "manage";
+    $("manageView").hidden = false;
+    requestAnimationFrame(() => $("manageView").classList.add("open"));
+    renderManage();
+  }
+  function closeManage() {
+    closeForm();
+    $("manageView").classList.remove("open");
+    state.view = "main";
+    setTimeout(() => { $("manageView").hidden = true; }, 220);
+  }
+
+  function driveOptions(current) {
+    const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("");
+    const used = new Set(state.usedDrives.map((d) => d.toUpperCase()));
+    return letters.map((l) => {
+      const busy = used.has(l) && l !== (current || "").toUpperCase();
+      return `<option value="${l}" ${busy ? "disabled" : ""} ${l === current ? "selected" : ""}>${l}:${busy ? " (in use)" : ""}</option>`;
+    }).join("");
+  }
+
+  function openForm(server) {
+    state.editing = server ? server.id : null;
+    const s = server || { drive: firstFreeDrive(), port: 22, auth: "password" };
+    $("formTitle").textContent = server ? "Edit server" : "New server";
+    $("fName").value = s.name || "";
+    $("fHost").value = s.host || "";
+    $("fPort").value = s.port || 22;
+    $("fUser").value = s.user || "";
+    $("fAuth").value = s.auth || "password";
+    $("fKey").value = s.keyPath || "";
+    $("fRemote").value = s.remote || "";
+    $("fDrive").innerHTML = driveOptions(s.drive);
+    $("fDrive").value = s.drive || firstFreeDrive();
+    $("fAutostart").checked = Boolean(s.autostart);
+    $("fReadonly").checked = Boolean(s.readonly);
+    $("fSecret").value = "";
+    $("formError").className = "form-error";
+    authChanged();
+    $("manageList").hidden = true;
+    $("btnAdd").hidden = true;
+    $("form").classList.add("open");
+    $("manageView").querySelector(".view-body").scrollTop = 0;
+    $("fName").focus();
+  }
+
+  function firstFreeDrive() {
+    const used = new Set(state.usedDrives.map((d) => d.toUpperCase()));
+    return "EFGHIJKLMNOPQRSTUVWXYZ".split("").find((l) => !used.has(l)) || "W";
+  }
+
+  function closeForm() {
+    $("form").classList.remove("open");
+    $("manageList").hidden = false;
+    $("btnAdd").hidden = false;
+    state.editing = null;
+  }
+
+  function authChanged() {
+    const auth = $("fAuth").value;
+    const isKey = auth === "key";
+    $("keyWrap").hidden = !isKey;
+    $("secretWrap").hidden = isKey;
+    $("secretLabel").textContent = "Password";
+    $("fKey").required = false;
+  }
+
+  async function saveForm(event) {
+    event.preventDefault();
+    const auth = $("fAuth").value;
+    const server = {
+      id: state.editing || "",
+      name: $("fName").value.trim(),
+      host: $("fHost").value.trim(),
+      port: Number($("fPort").value) || 22,
+      user: $("fUser").value.trim(),
+      auth,
+      keyPath: auth === "key" ? $("fKey").value.trim() : "",
+      remote: $("fRemote").value.trim(),
+      drive: $("fDrive").value,
+      readonly: $("fReadonly").checked,
+      autostart: $("fAutostart").checked
+    };
+    if (!server.host || !server.user) {
+      const err = $("formError");
+      err.textContent = "Host and user are required.";
+      err.className = "form-error show";
+      return;
+    }
+    const secret = auth === "password" ? $("fSecret").value : null;
+    $("btnSave").disabled = true;
+    try {
+      const res = await api("save_server", { server, secret });
+      apply(res);
+      closeForm();
+      toast("Saved.");
+    } catch (err) {
+      const box = $("formError");
+      box.textContent = typeof err === "string" ? err : String(err);
+      box.className = "form-error show";
+    } finally {
+      $("btnSave").disabled = false;
+    }
+  }
+
+  async function removeServer(id) {
+    state.confirmId = null;
+    renderManage();
+    await call("delete_server", { id });
+  }
+
+  /* ---------------- Events ---------------- */
+  listEl.addEventListener("click", (e) => {
+    const toggle = e.target.closest("[data-toggle]");
+    if (toggle) { toggleServer(toggle.dataset.toggle); return; }
+    const retry = e.target.closest("[data-retry]");
+    if (retry) { toggleServer(retry.dataset.retry); return; }
+    const add = e.target.closest("[data-empty-add]");
+    if (add) { openManage(); openForm(null); }
+  });
+
+  $("manageList").addEventListener("click", (e) => {
+    const edit = e.target.closest("[data-edit]");
+    if (edit) { openForm(state.servers.find((s) => s.id === edit.dataset.edit)); return; }
+    const del = e.target.closest("[data-delete]");
+    if (del) { state.confirmId = del.dataset.delete; renderManage(); return; }
+    const yes = e.target.closest("[data-confirm]");
+    if (yes) { removeServer(yes.dataset.confirm); return; }
+    const no = e.target.closest("[data-cancel]");
+    if (no) { state.confirmId = null; renderManage(); }
+  });
+
+  $("btnManage").addEventListener("click", openManage);
+  $("btnManageTop").addEventListener("click", openManage);
+  $("btnBack").addEventListener("click", closeManage);
+  $("btnAdd").addEventListener("click", () => openForm(null));
+  $("btnCancel").addEventListener("click", closeForm);
+  $("form").addEventListener("submit", saveForm);
+  $("fAuth").addEventListener("change", authChanged);
+
+  $("autostartApp").addEventListener("change", async (e) => {
+    const enabled = e.target.checked;
+    try {
+      const res = await api("set_autostart", { enabled });
+      state.autostart = Boolean(res);
+      e.target.checked = state.autostart;
+      toast(state.autostart ? "Autostart enabled." : "Autostart disabled.");
+    } catch (err) {
+      e.target.checked = !enabled;
+      toast(typeof err === "string" ? err : String(err), "err");
+    }
+  });
+
+  $("btnInstallDeps").addEventListener("click", async () => {
+    toast("Starting installation …");
+    try {
+      await api("install_deps");
+      const b = await api("bootstrap");
+      apply(b);
+    } catch (err) {
+      toast(typeof err === "string" ? err : String(err), "err");
+    }
+  });
+
+  $("btnQuit").addEventListener("click", () => api("quit_app"));
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if ($("form").classList.contains("open")) { closeForm(); return; }
+    if (state.view === "manage") { closeManage(); return; }
+    api("hide_window");
+  });
+
+  /* ---------------- Start ---------------- */
+  (async () => {
+    try {
+      const b = await api("bootstrap");
+      apply(b);
+    } catch (err) {
+      toast("Startup failed: " + (typeof err === "string" ? err : String(err)), "err");
+    }
+  })();
+})();
+</script>
+</body>
+</html>
