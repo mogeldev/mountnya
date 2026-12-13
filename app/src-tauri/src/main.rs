@@ -559,6 +559,7 @@ fn unmount_drive(state: &AppState, drive: &str) {
     if let Some(mut child) = child {
         let _ = child.kill();
         let _ = child.wait();
+        announce_removed(drive);
     }
 }
 
@@ -567,8 +568,60 @@ fn mounted_drives(state: &AppState) -> Vec<String> {
     let Ok(mut mounts) = state.mounts.lock() else {
         return Vec::new();
     };
-    mounts.retain(|_, child| matches!(child.try_wait(), Ok(None)));
+    mounts.retain(|drive, child| {
+        let alive = matches!(child.try_wait(), Ok(None));
+        if !alive {
+            announce_removed(drive);
+        }
+        alive
+    });
     mounts.keys().cloned().collect()
+}
+
+/// Tells Explorer a drive letter is gone, as `DefineDosDevice` does on a clean
+/// unmount. A killed sshfs never unmounts cleanly, so without this Explorer keeps
+/// showing the drive crossed out under "Network locations".
+#[cfg(windows)]
+fn announce_removed(drive: &str) {
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        BroadcastSystemMessageW, BSF_FORCEIFHUNG, BSF_NOHANG, BSF_NOTIMEOUTIFNOTHUNG,
+        BSM_APPLICATIONS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DBTF_NET, DBT_DEVICEREMOVECOMPLETE, DBT_DEVTYP_VOLUME, DEV_BROADCAST_VOLUME,
+        WM_DEVICECHANGE,
+    };
+    let Some(index) = drive_index(drive) else {
+        return;
+    };
+    let volume = DEV_BROADCAST_VOLUME {
+        dbcv_size: std::mem::size_of::<DEV_BROADCAST_VOLUME>() as u32,
+        dbcv_devicetype: DBT_DEVTYP_VOLUME,
+        dbcv_reserved: 0,
+        dbcv_unitmask: 1 << index,
+        dbcv_flags: DBTF_NET,
+    };
+    let mut recipients = BSM_APPLICATIONS;
+    unsafe {
+        BroadcastSystemMessageW(
+            BSF_FORCEIFHUNG | BSF_NOHANG | BSF_NOTIMEOUTIFNOTHUNG,
+            &mut recipients,
+            WM_DEVICECHANGE,
+            DBT_DEVICEREMOVECOMPLETE as usize,
+            &volume as *const _ as isize,
+        )
+    };
+}
+
+#[cfg(not(windows))]
+fn announce_removed(_drive: &str) {}
+
+/// 0 for A through 25 for Z.
+fn drive_index(drive: &str) -> Option<u32> {
+    match drive.as_bytes() {
+        [c] if c.is_ascii_alphabetic() => Some(u32::from(c.to_ascii_uppercase() - b'A')),
+        _ => None,
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1097,6 +1150,15 @@ mod tests {
         assert!(!path.exists());
         assert!(dir.join("servers.json.bad").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drive_letters_map_to_unit_mask_bits() {
+        assert_eq!(drive_index("A"), Some(0));
+        assert_eq!(drive_index("q"), Some(16));
+        assert_eq!(drive_index("Z"), Some(25));
+        assert_eq!(drive_index("Q:"), None);
+        assert_eq!(drive_index(""), None);
     }
 
     #[test]
