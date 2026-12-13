@@ -226,6 +226,48 @@ fn hide_console(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn hide_console(_cmd: &mut Command) {}
 
+/// Puts a process in a job that Windows kills as soon as MountNya's process ends,
+/// even when it is killed (installer update, crash, Task Manager). Without it an
+/// sshfs would keep its drive mounted with no app left to disconnect it.
+#[cfg(windows)]
+fn end_with_app(child: &Child) {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    // Never closed on purpose: Windows closes it when this process ends,
+    // and that is what kills the job's processes. Stored as usize to be Sync.
+    static JOB: OnceLock<usize> = OnceLock::new();
+    let job = *JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return 0;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of_val(&info) as u32,
+        );
+        if ok == 0 {
+            return 0;
+        }
+        job as usize
+    });
+    if job != 0 {
+        // On failure the drive still mounts; it just is not cleaned up after a crash.
+        unsafe { AssignProcessToJobObject(job as _, child.as_raw_handle() as _) };
+    }
+}
+
+#[cfg(not(windows))]
+fn end_with_app(_child: &Child) {}
+
 /// Quotes one argument for a Cygwin program. Cygwin parses the command line
 /// itself: `"` and `'` quote anywhere in a word, and inside `"..."` both `""`
 /// and `\"` stand for a literal quote. Trailing backslashes stay outside.
@@ -480,6 +522,7 @@ fn spawn_sshfs(
     let mut child = cmd
         .spawn()
         .map_err(|e| MountError::Other(format!("Could not start sshfs.exe: {e}")))?;
+    end_with_app(&child);
     // The password goes through stdin, never onto a command line.
     if let (Some(secret), Some(mut stdin)) = (secret, child.stdin.take()) {
         let _ = stdin.write_all(format!("{secret}\n").as_bytes());

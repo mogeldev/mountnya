@@ -25,8 +25,8 @@
 !macroend
 
 !macro NSIS_HOOK_POSTUNINSTALL
-  ; Deliberately do not delete drives: "net use /persistent:no" makes all
-  ; MountNya drives disappear at sign-out at the latest, and we do not want
-  ; to touch any other network drives of the user.
-  DetailPrint "MountNya: drives are disconnected at sign-out."
+  ; Nothing to clean up: MountNya's sshfs processes sit in a job that Windows
+  ; ends together with the app, so its drives are gone once the installer has
+  ; closed it. Other SSHFS-Win drives of the user are not touched.
+  DetailPrint "MountNya: drives were disconnected when the app closed."
 !macroend

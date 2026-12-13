@@ -1990,7 +1990,7 @@ dependencies = [
 
 [[package]]
 name = "mountnya"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "keyring",
  "serde",
@@ -1998,6 +1998,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-autostart",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
