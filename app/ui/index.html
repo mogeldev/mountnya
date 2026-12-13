@@ -162,6 +162,17 @@
   .form-error{display:none;margin:8px 0 0;font-size:10.5px;color:#c4566f}
   .form-error.show{display:block}
 
+  /* ---------- Host key dialog ---------- */
+  .dialog{position:absolute;inset:0;z-index:15;display:grid;place-items:center;padding:16px;background:rgba(20,20,40,.55)}
+  .dialog-box{width:100%;padding:14px;border-radius:16px;background:#fbfaff;color:var(--ink);box-shadow:0 18px 40px rgba(20,18,50,.45)}
+  .dialog-box h3{margin:0 0 6px;font-size:14px;font-weight:800}
+  .dialog-box p{margin:0 0 8px;font-size:11.5px;color:var(--ink-2)}
+  .dialog-box.changed{border:2px solid var(--err)}
+  .dialog-box.changed h3{color:var(--err)}
+  .fps{margin:0 0 8px;padding:7px 9px;list-style:none;border-radius:9px;background:rgba(140,130,200,.12);
+    font:11px/1.5 Consolas,"Cascadia Mono",monospace;word-break:break-all;user-select:text}
+  .dialog-box .form-actions .btn.primary.danger{background:linear-gradient(135deg,#ef7b76,#d9645f);box-shadow:none}
+
   /* ---------- Toast ---------- */
   .toast{position:absolute;left:14px;right:14px;bottom:14px;z-index:20;padding:9px 11px;border-radius:12px;
     background:rgba(52,55,84,.94);color:#fff;font-size:11.5px;box-shadow:0 12px 26px rgba(40,35,80,.35);
@@ -252,6 +263,19 @@
     </div>
   </section>
 
+  <div class="dialog" id="hostKeyDialog" hidden>
+    <div class="dialog-box" id="hostKeyBox" role="alertdialog" aria-modal="true" aria-labelledby="hostKeyTitle" aria-describedby="hostKeyText">
+      <h3 id="hostKeyTitle"></h3>
+      <p id="hostKeyText"></p>
+      <ul class="fps" id="hostKeyFps"></ul>
+      <p>Only continue if this matches the fingerprint your server or hoster shows.</p>
+      <div class="form-actions">
+        <button type="button" class="btn ghost" id="btnKeyCancel">Cancel</button>
+        <button type="button" class="btn primary" id="btnKeyTrust">Trust and connect</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <p class="sr" id="sr" role="status" aria-live="polite"></p>
 </div>
@@ -284,6 +308,7 @@
   };
   let demo = structuredClone(DEMO);
   let demoTimer = null;
+  const demoTrusted = new Set(["hetzner-web", "dev-box"]);
 
   const mockApi = {
     bootstrap: async () => structuredClone(stripRuntime(demo)),
@@ -301,11 +326,16 @@
     mount_server: async ({ id }) => {
       const s = demo.servers.find((x) => x.id === id);
       await new Promise((r) => setTimeout(r, 700));
+      if (!demoTrusted.has(id)) {
+        return { id, host: s.host, changed: id === "backup",
+          fingerprints: ["ssh-ed25519 SHA256:pPq3Xb7h0dA1demoFingerprintOnlyR4nd0mT9k2YwZ"] };
+      }
       if (s.host.includes("backup")) throw "Host unreachable: " + s.host;
       if (!demo.usedDrives.includes(s.drive)) demo.usedDrives.push(s.drive);
       demo.mounted.push(s.drive);
       return structuredClone(stripRuntime(demo));
     },
+    trust_host_key: async ({ id }) => { demoTrusted.add(id); return mockApi.mount_server({ id }); },
     unmount_server: async ({ id }) => {
       const s = demo.servers.find((x) => x.id === id);
       await new Promise((r) => setTimeout(r, 350));
@@ -444,7 +474,42 @@
     const s = state.servers.find((x) => x.id === id);
     if (!s || state.busy.has(id)) return;
     state.busy.add(id); renderList();
-    await call(isOn(s) ? "unmount_server" : "mount_server", { id }, { busyId: id });
+    const res = await call(isOn(s) ? "unmount_server" : "mount_server", { id }, { busyId: id });
+    if (res && res.fingerprints) showHostKey(res);
+  }
+
+  /* Nothing is sent to a server until the user has confirmed its host key. */
+  let hostKeyFor = null;
+  function showHostKey(p) {
+    const s = state.servers.find((x) => x.id === p.id);
+    const name = s ? s.name : p.host;
+    hostKeyFor = p.id;
+    $("hostKeyBox").classList.toggle("changed", Boolean(p.changed));
+    $("hostKeyTitle").textContent = p.changed ? "Warning: server key has changed!" : "New server: check its key";
+    $("hostKeyText").textContent = p.changed
+      ? `${name} (${p.host}) now shows a different key than before. This happens after a reinstall, but it can also mean someone is intercepting the connection. Nothing was sent.`
+      : `First connection to ${name} (${p.host}). Its key fingerprint is:`;
+    const list = $("hostKeyFps");
+    list.replaceChildren(...p.fingerprints.map((f) => { const li = document.createElement("li"); li.textContent = f; return li; }));
+    $("btnKeyTrust").textContent = p.changed ? "Trust new key" : "Trust and connect";
+    $("btnKeyTrust").classList.toggle("danger", Boolean(p.changed));
+    $("hostKeyDialog").hidden = false;
+    $("btnKeyCancel").focus();
+  }
+  function closeHostKey() {
+    $("hostKeyDialog").hidden = true;
+    // The list is re-rendered meanwhile, so look the switch up again.
+    const toggle = hostKeyFor && listEl.querySelector(`[data-toggle="${CSS.escape(hostKeyFor)}"]`);
+    if (toggle) toggle.focus();
+    hostKeyFor = null;
+  }
+  async function trustHostKey() {
+    const id = hostKeyFor;
+    closeHostKey();
+    if (!id) return;
+    state.busy.add(id); renderList();
+    const res = await call("trust_host_key", { id }, { busyId: id });
+    if (res && res.fingerprints) showHostKey(res);
   }
 
   function openManage() {
@@ -577,6 +642,8 @@
   $("btnCancel").addEventListener("click", closeForm);
   $("form").addEventListener("submit", saveForm);
   $("fAuth").addEventListener("change", authChanged);
+  $("btnKeyCancel").addEventListener("click", closeHostKey);
+  $("btnKeyTrust").addEventListener("click", trustHostKey);
 
   $("autostartApp").addEventListener("change", async (e) => {
     const enabled = e.target.checked;
@@ -610,6 +677,7 @@
 
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
+    if (!$("hostKeyDialog").hidden) { closeHostKey(); return; }
     if ($("form").classList.contains("open")) { closeForm(); return; }
     if (state.view === "manage") { closeManage(); return; }
     api("hide_window");

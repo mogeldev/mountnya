@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::HashMap;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -67,9 +70,31 @@ struct Bootstrap {
     autostart: bool,
 }
 
+/// Asks the user to confirm a server's host key before anything is sent to it.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct HostKeyPrompt {
+    id: String,
+    host: String,
+    fingerprints: Vec<String>,
+    /// The server was trusted before and now presents a different key.
+    changed: bool,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum MountOutcome {
+    Done(Bootstrap),
+    Trust(HostKeyPrompt),
+}
+
 struct AppState {
     servers: Mutex<Vec<Server>>,
     config_path: PathBuf,
+    /// Running sshfs processes by drive letter; killing one unmounts its drive.
+    mounts: Mutex<HashMap<String, Child>>,
+    /// Scanned host keys awaiting confirmation: server id -> (known_hosts name, lines).
+    pending_keys: Mutex<HashMap<String, (String, String)>>,
 }
 
 /* ------------------------------------------------------------------ */
@@ -98,14 +123,19 @@ fn new_id() -> String {
 
 fn persist(state: &AppState, servers: &[Server]) -> Result<(), String> {
     let raw = serde_json::to_string_pretty(servers).map_err(|e| e.to_string())?;
-    if let Some(parent) = state.config_path.parent() {
+    write_atomic(&state.config_path, &raw)
+}
+
+fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    // Write to a temp file first so a crash cannot leave a truncated config.
-    let tmp = state.config_path.with_extension("json.tmp");
-    fs::write(&tmp, raw)
-        .and_then(|_| fs::rename(&tmp, &state.config_path))
-        .map_err(|e| format!("Saving configuration: {e}"))
+    // Write to a temp file first so a crash cannot leave a truncated file.
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    fs::write(&tmp, content)
+        .and_then(|_| fs::rename(&tmp, path))
+        .map_err(|e| format!("Saving {}: {e}", path.display()))
 }
 
 /* ------------------------------------------------------------------ */
@@ -196,46 +226,49 @@ fn hide_console(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn hide_console(_cmd: &mut Command) {}
 
-fn run_net(args: &[&str]) -> Result<String, String> {
-    let mut cmd = Command::new("net");
-    cmd.args(args);
-    hide_console(&mut cmd);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Could not start net.exe: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    if out.status.success() {
-        Ok(stdout)
-    } else {
-        let msg = [stderr, stdout]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ");
-        Err(if msg.is_empty() {
-            format!("net use failed ({:?})", out.status.code())
-        } else {
-            msg
-        })
+/// Quotes one argument for a Cygwin program. Cygwin parses the command line
+/// itself: `"` and `'` quote anywhere in a word, and inside `"..."` both `""`
+/// and `\"` stand for a literal quote. Trailing backslashes stay outside.
+fn cyg_quote(arg: &str) -> String {
+    let body = arg.trim_end_matches('\\');
+    format!("\"{}\"{}", body.replace('"', "\"\""), &arg[body.len()..])
+}
+
+/// Adds arguments to a Cygwin program (SSHFS-Win's sshfs and OpenSSH tools).
+#[cfg(windows)]
+fn cyg_args<S: AsRef<str>>(cmd: &mut Command, args: impl IntoIterator<Item = S>) {
+    use std::os::windows::process::CommandExt;
+    for arg in args {
+        cmd.raw_arg(cyg_quote(arg.as_ref()));
     }
 }
 
-fn unc_for(server: &Server) -> String {
+#[cfg(not(windows))]
+fn cyg_args<S: AsRef<str>>(cmd: &mut Command, args: impl IntoIterator<Item = S>) {
+    cmd.args(args.into_iter().map(|a| a.as_ref().to_string()));
+}
+
+/// "" and "~..." are relative to the home directory, "/..." to the server root.
+/// Returns (home-relative, path without leading/trailing slashes).
+fn split_remote(server: &Server) -> (bool, String) {
     let remote = server.remote.trim();
-    let key = server.auth == "key";
-    // "" and "~..." are relative to the home directory, "/..." to the server root.
     let (home, rest) = match remote.strip_prefix('~') {
         Some(r) => (true, r),
         None => (!remote.starts_with('/'), remote),
     };
-    let prefix = match (home, key) {
+    (home, rest.trim_matches('/').to_string())
+}
+
+/// The UNC name the drive shows in Explorer, as SSHFS-Win's own mounts do.
+fn unc_for(server: &Server) -> String {
+    let (home, path) = split_remote(server);
+    let prefix = match (home, server.auth == "key") {
         (true, false) => "sshfs",
         (true, true) => "sshfs.k",
         (false, false) => "sshfs.r",
         (false, true) => "sshfs.kr",
     };
-    let path = rest.trim_matches('/').replace('/', "\\");
+    let path = path.replace('/', "\\");
     let host = format!("{}@{}!{}", server.user, server.host, server.port);
     if path.is_empty() {
         format!(r"\\{prefix}\{host}")
@@ -244,26 +277,252 @@ fn unc_for(server: &Server) -> String {
     }
 }
 
-/// Drive letters in `net use` output that point at `\\sshfs...`. Parsed by
-/// position, not by words, so it works on any Windows language.
-fn sshfs_letters(net_use: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in net_use.lines() {
-        let mut toks = line.split_whitespace();
-        while let Some(t) = toks.next() {
-            if t.len() == 2 && t.ends_with(':') && t.as_bytes()[0].is_ascii_alphabetic() {
-                if toks.next().is_some_and(|r| r.to_lowercase().starts_with(r"\\sshfs")) {
-                    out.push(t[..1].to_uppercase());
-                }
-                break;
-            }
-        }
+/// `user@host:path` for sshfs.
+fn remote_for(server: &Server) -> String {
+    let (home, path) = split_remote(server);
+    let root = if home { "" } else { "/" };
+    format!("{}@{}:{root}{path}", server.user, server.host)
+}
+
+/* ------------------------------------------------------------------ */
+/* Host keys                                                           */
+/* ------------------------------------------------------------------ */
+
+/// The server's name in known_hosts: `host`, or `[host]:port` off port 22.
+fn host_pattern(server: &Server) -> String {
+    let host = server.host.to_lowercase();
+    if server.port == 22 {
+        host
+    } else {
+        format!("[{host}]:{}", server.port)
     }
+}
+
+fn known_hosts_path(state: &AppState) -> PathBuf {
+    state.config_path.with_file_name("known_hosts")
+}
+
+fn is_known(known_hosts: &str, pattern: &str) -> bool {
+    known_hosts
+        .lines()
+        .any(|l| l.split_whitespace().next() == Some(pattern))
+}
+
+/// `known_hosts` with every entry for `pattern` replaced by `lines`.
+fn replace_known(known_hosts: &str, pattern: &str, lines: &str) -> String {
+    let mut out: String = known_hosts
+        .lines()
+        .filter(|l| l.split_whitespace().next() != Some(pattern))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    out.push_str(lines);
     out
 }
 
-fn mounted_drives() -> Vec<String> {
-    run_net(&["use"]).map(|o| sshfs_letters(&o)).unwrap_or_default()
+/// `debug1: Server host key: ssh-ed25519 SHA256:abc` -> `ssh-ed25519 SHA256:abc`
+fn fingerprint(ssh_log: &str) -> Option<String> {
+    let line = ssh_log.lines().find_map(|l| l.split_once("Server host key: "))?.1;
+    let mut t = line.split_whitespace();
+    Some(format!("{} {}", t.next()?, t.next().filter(|f| f.starts_with("SHA256:"))?))
+}
+
+/// A Windows path as Cygwin's ssh reads it in an option: forward slashes,
+/// `%` escaped (ssh expands it), quoted for spaces.
+fn ssh_file_opt(name: &str, path: &Path) -> String {
+    let p = path.to_string_lossy().replace('\\', "/").replace('%', "%%");
+    format!("-o{name}=\"{p}\"")
+}
+
+/// Connects once with SSHFS-Win's own ssh, which records the server's host key
+/// in a scratch file and stops before sending any credential.
+/// Returns the known_hosts line and the key's fingerprint.
+fn scan_host_key(server: &Server, scratch: &Path) -> Result<(String, String), String> {
+    let bin = sshfs_win()
+        .ok_or_else(|| "SSHFS-Win is not installed.".to_string())?
+        .with_file_name("ssh.exe");
+    let _ = fs::remove_file(scratch);
+    let mut cmd = Command::new(bin);
+    cyg_args(
+        &mut cmd,
+        [
+            "-v".to_string(),
+            "-oBatchMode=yes".into(),
+            "-oStrictHostKeyChecking=accept-new".into(),
+            "-oHashKnownHosts=no".into(),
+            ssh_file_opt("UserKnownHostsFile", scratch),
+            "-oPreferredAuthentications=none".into(),
+            "-oConnectTimeout=10".into(),
+            "-p".into(),
+            server.port.to_string(),
+            "--".into(),
+            format!("{}@{}", server.user, server.host),
+            "exit".into(),
+        ],
+    );
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    hide_console(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Could not start ssh.exe: {e}"))?;
+    let log = String::from_utf8_lossy(&out.stderr);
+    let recorded = fs::read_to_string(scratch).unwrap_or_default();
+    let _ = fs::remove_file(scratch);
+    let pattern = host_pattern(server);
+    let line = recorded.lines().find_map(|l| {
+        let mut t = l.split_whitespace().skip(1);
+        Some(format!("{pattern} {} {}\n", t.next()?, t.next()?))
+    });
+    match (line, fingerprint(&log)) {
+        (Some(line), Some(fp)) => Ok((line, fp)),
+        _ => {
+            let reason = log.lines().rfind(|l| !l.starts_with("debug")).unwrap_or("").trim();
+            Err(format!("Could not read the host key of {}. {reason}", server.host))
+        }
+    }
+}
+
+fn host_key_prompt(
+    state: &AppState,
+    server: &Server,
+    changed: bool,
+) -> Result<HostKeyPrompt, String> {
+    let scratch = state
+        .config_path
+        .with_file_name(format!("known_hosts.{}.scan", server.id));
+    let (lines, fingerprint) = scan_host_key(server, &scratch)?;
+    let pattern = host_pattern(server);
+    state
+        .pending_keys
+        .lock()
+        .map_err(|e| e.to_string())?
+        .insert(server.id.clone(), (pattern.clone(), lines));
+    Ok(HostKeyPrompt {
+        id: server.id.clone(),
+        host: pattern,
+        fingerprints: vec![fingerprint],
+        changed,
+    })
+}
+
+/* ------------------------------------------------------------------ */
+/* Mounting                                                            */
+/* ------------------------------------------------------------------ */
+
+enum MountError {
+    HostKey,
+    Other(String),
+}
+
+/// fuse option values treat `,` and `\` as special.
+fn opt_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace(',', "\\,")
+}
+
+/// The arguments SSHFS-Win's `svc` mode uses, but with host key checking on.
+fn sshfs_args(server: &Server, known_hosts: &Path) -> Vec<String> {
+    let auth = if server.auth == "key" {
+        "-oPreferredAuthentications=publickey"
+    } else {
+        "-opassword_stdin"
+    };
+    vec![
+        "-f".into(),
+        "-orellinks".into(),
+        "-ofstypename=SSHFS".into(),
+        "-ouid=-1,gid=-1".into(),
+        "-ossh_command=/usr/bin/ssh.exe".into(),
+        "-oStrictHostKeyChecking=yes".into(),
+        opt_escape(&ssh_file_opt("UserKnownHostsFile", known_hosts)),
+        "-oNumberOfPasswordPrompts=1".into(),
+        format!("-oPort={}", server.port),
+        auth.into(),
+        format!("--VolumePrefix={}", &unc_for(server)[1..]),
+        remote_for(server),
+        format!("{}:", server.drive),
+    ]
+}
+
+fn mount_error(stderr: &str) -> MountError {
+    if stderr.contains("Host key verification failed") {
+        return MountError::HostKey;
+    }
+    let msg = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    MountError::Other(if msg.is_empty() {
+        "sshfs stopped without an error message.".into()
+    } else {
+        msg
+    })
+}
+
+/// Starts sshfs and waits until the drive appears or sshfs gives up.
+fn spawn_sshfs(
+    server: &Server,
+    known_hosts: &Path,
+    secret: Option<&str>,
+) -> Result<Child, MountError> {
+    let bin = sshfs_win()
+        .ok_or_else(|| MountError::Other("SSHFS-Win is not installed.".into()))?
+        .with_file_name("sshfs.exe");
+    let mut cmd = Command::new(bin);
+    cyg_args(&mut cmd, sshfs_args(server, known_hosts));
+    cmd.stdin(if secret.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    hide_console(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| MountError::Other(format!("Could not start sshfs.exe: {e}")))?;
+    // The password goes through stdin, never onto a command line.
+    if let (Some(secret), Some(mut stdin)) = (secret, child.stdin.take()) {
+        let _ = stdin.write_all(format!("{secret}\n").as_bytes());
+    }
+    // Drain stderr on a thread so a chatty sshfs can never block on a full pipe.
+    let stderr = child.stderr.take();
+    let errors = thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut e) = stderr {
+            let _ = e.read_to_string(&mut s);
+        }
+        s
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Err(mount_error(&errors.join().unwrap_or_default())),
+            Ok(None) if drive_in_use(&server.drive) => return Ok(child),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(200)),
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(MountError::Other(match other {
+                    Err(e) => e.to_string(),
+                    _ => format!("Timed out connecting to {}.", server.host),
+                }));
+            }
+        }
+    }
+}
+
+fn unmount_drive(state: &AppState, drive: &str) {
+    let child = state.mounts.lock().ok().and_then(|mut m| m.remove(drive));
+    if let Some(mut child) = child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Drives whose sshfs is still running; one that died (connection lost) is dropped.
+fn mounted_drives(state: &AppState) -> Vec<String> {
+    let Ok(mut mounts) = state.mounts.lock() else {
+        return Vec::new();
+    };
+    mounts.retain(|_, child| matches!(child.try_wait(), Ok(None)));
+    mounts.keys().cloned().collect()
 }
 
 /* ------------------------------------------------------------------ */
@@ -359,14 +618,14 @@ fn snapshot(app: &AppHandle, state: &AppState) -> Bootstrap {
     Bootstrap {
         servers: state.servers.lock().map(|s| s.clone()).unwrap_or_default(),
         used_drives: used_drives(),
-        mounted_drives: mounted_drives(),
+        mounted_drives: mounted_drives(state),
         deps: deps(),
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
     }
 }
 
 // `(async)` runs these on a worker thread; plain commands run on the UI thread
-// and would freeze the window while `net use` waits on an unreachable host.
+// and would freeze the window while sshfs waits on an unreachable host.
 #[tauri::command(async)]
 fn bootstrap(app: AppHandle, state: State<'_, AppState>) -> Bootstrap {
     snapshot(&app, &state)
@@ -433,36 +692,30 @@ fn delete_server(
 ) -> Result<Bootstrap, String> {
     {
         let mut list = state.servers.lock().map_err(|e| e.to_string())?;
-        if let Some(server) = list.iter().find(|s| s.id == id).cloned() {
-            if mounted_drives().contains(&server.drive) {
-                let _ = run_net(&[
-                    "use",
-                    &format!("{}:", server.drive),
-                    "/delete",
-                    "/y",
-                ]);
-            }
+        if let Some(server) = list.iter().find(|s| s.id == id) {
+            unmount_drive(&state, &server.drive);
         }
         list.retain(|s| s.id != id);
         persist(&state, &list)?;
     }
     cred_delete(&id);
+    if let Ok(mut pending) = state.pending_keys.lock() {
+        pending.remove(&id);
+    }
     Ok(snapshot(&app, &state))
 }
 
-#[tauri::command(async)]
-fn mount_server(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<Bootstrap, String> {
-    let server = {
-        let list = state.servers.lock().map_err(|e| e.to_string())?;
-        list.iter()
-            .find(|s| s.id == id)
-            .cloned()
-            .ok_or_else(|| "Server not found.".to_string())?
-    };
+fn find_server(state: &AppState, id: &str) -> Result<Server, String> {
+    let list = state.servers.lock().map_err(|e| e.to_string())?;
+    list.iter()
+        .find(|s| s.id == id)
+        .cloned()
+        .ok_or_else(|| "Server not found.".to_string())
+}
+
+/// Mounts only over a host key the user confirmed; otherwise asks for one.
+fn do_mount(app: &AppHandle, state: &AppState, id: &str) -> Result<MountOutcome, String> {
+    let server = find_server(state, id)?;
 
     if server.drive.trim().is_empty() {
         return Err("No drive letter selected.".into());
@@ -480,22 +733,64 @@ fn mount_server(
         return Err("SSHFS-Win is not installed.".into());
     }
 
-    let drive = format!("{}:", server.drive);
-    let unc = unc_for(&server);
-    let user_arg = format!("/user:{}", server.user);
-    let secret = if server.auth == "password" { cred_get(&server.id) } else { None };
-    // The password goes straight to `net use`: a stored credential did not match
-    // the port-suffixed server name (`user@host!22`) and failed with error 1223.
-    // It is visible on the command line of net.exe for a moment.
-    let mut args = vec!["use", &drive, &unc];
-    if let Some(secret) = &secret {
-        args.push(secret);
-        args.push(&user_arg);
+    let known_hosts = known_hosts_path(state);
+    let trusted = fs::read_to_string(&known_hosts).unwrap_or_default();
+    if !is_known(&trusted, &host_pattern(&server)) {
+        return host_key_prompt(state, &server, false).map(MountOutcome::Trust);
     }
-    args.push("/persistent:no");
-    run_net(&args)?;
 
-    Ok(snapshot(&app, &state))
+    let secret = if server.auth == "password" {
+        Some(cred_get(&server.id).ok_or_else(|| {
+            "No password stored for this server. Edit it and enter the password.".to_string()
+        })?)
+    } else {
+        None
+    };
+    match spawn_sshfs(&server, &known_hosts, secret.as_deref()) {
+        Ok(child) => {
+            state
+                .mounts
+                .lock()
+                .map_err(|e| e.to_string())?
+                .insert(server.drive.clone(), child);
+            Ok(MountOutcome::Done(snapshot(app, state)))
+        }
+        // A trusted server failed verification: its key has changed.
+        Err(MountError::HostKey) => host_key_prompt(state, &server, true).map(MountOutcome::Trust),
+        Err(MountError::Other(msg)) => Err(msg),
+    }
+}
+
+#[tauri::command(async)]
+fn mount_server(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<MountOutcome, String> {
+    do_mount(&app, &state, &id)
+}
+
+/// Pins the host key the user just confirmed, then mounts.
+#[tauri::command(async)]
+fn trust_host_key(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<MountOutcome, String> {
+    let server = find_server(&state, &id)?;
+    let (pattern, lines) = state
+        .pending_keys
+        .lock()
+        .map_err(|e| e.to_string())?
+        .remove(&id)
+        .ok_or_else(|| "No host key is waiting for confirmation.".to_string())?;
+    if pattern != host_pattern(&server) {
+        return Err("The server was changed. Please connect again.".into());
+    }
+    let path = known_hosts_path(&state);
+    let current = fs::read_to_string(&path).unwrap_or_default();
+    write_atomic(&path, &replace_known(&current, &pattern, &lines))?;
+    do_mount(&app, &state, &id)
 }
 
 #[tauri::command(async)]
@@ -504,17 +799,8 @@ fn unmount_server(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Bootstrap, String> {
-    let server = {
-        let list = state.servers.lock().map_err(|e| e.to_string())?;
-        list.iter()
-            .find(|s| s.id == id)
-            .cloned()
-            .ok_or_else(|| "Server not found.".to_string())?
-    };
-    if mounted_drives().contains(&server.drive) {
-        let drive = format!("{}:", server.drive);
-        let _ = run_net(&["use", &drive, "/delete", "/y"]);
-    }
+    let server = find_server(&state, &id)?;
+    unmount_drive(&state, &server.drive);
     Ok(snapshot(&app, &state))
 }
 
@@ -607,6 +893,7 @@ fn main() {
             save_server,
             delete_server,
             mount_server,
+            trust_host_key,
             unmount_server,
             set_autostart,
             install_deps,
@@ -637,6 +924,8 @@ fn main() {
             app.manage(AppState {
                 servers: Mutex::new(servers),
                 config_path,
+                mounts: Mutex::new(HashMap::new()),
+                pending_keys: Mutex::new(HashMap::new()),
             });
 
             // WebView2 gets its own data directory, created beforehand.
@@ -683,8 +972,22 @@ fn main() {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("MountNya failed to start");
+        .build(tauri::generate_context!())
+        .expect("MountNya failed to start")
+        .run(|app, event| {
+            // The drives live in our sshfs processes: unmount them on quit
+            // instead of leaving orphans no later run can disconnect.
+            if let (tauri::RunEvent::Exit, Some(state)) = (event, app.try_state::<AppState>()) {
+                let drives: Vec<String> = state
+                    .mounts
+                    .lock()
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
+                for drive in drives {
+                    unmount_drive(&state, &drive);
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -759,13 +1062,65 @@ mod tests {
     }
 
     #[test]
-    fn finds_only_sshfs_drives_in_net_use() {
-        let out = "New connections will be remembered.\n\n\
-Status       Local     Remote                    Network\n\
--------------------------------------------------------------------\n\
-OK           W:        \\\\sshfs.r\\u@example.com!22\\var\\www  Microsoft Windows Network\n\
-OK           Z:        \\\\nas\\share             Microsoft Windows Network\n\
-Nicht verf.  S:        \\\\SSHFS\\u@h!22\\x  Microsoft Windows Network\n";
-        assert_eq!(sshfs_letters(out), vec!["W".to_string(), "S".to_string()]);
+    fn sshfs_remote_spec() {
+        assert_eq!(remote_for(&server("password", "")), "u@example.com:");
+        assert_eq!(remote_for(&server("key", "~/docs/")), "u@example.com:docs");
+        assert_eq!(remote_for(&server("key", "/var/www")), "u@example.com:/var/www");
+        assert_eq!(remote_for(&server("key", "/")), "u@example.com:/");
+    }
+
+    #[test]
+    fn sshfs_checks_host_keys_and_keeps_password_off_command_line() {
+        let args = sshfs_args(&server("password", "/srv"), Path::new(r"C:\Users\A, B\known_hosts"));
+        assert!(args.contains(&"-oStrictHostKeyChecking=yes".to_string()));
+        assert!(args.contains(&r#"-oUserKnownHostsFile="C:/Users/A\, B/known_hosts""#.to_string()));
+        assert!(args.contains(&"-opassword_stdin".to_string()));
+        assert!(args.contains(&r"--VolumePrefix=\sshfs.r\u@example.com!2222\srv".to_string()));
+        assert!(!args.iter().any(|a| a.contains("StrictHostKeyChecking=no")));
+        assert_eq!(&args[args.len() - 2..], ["u@example.com:/srv", "W:"]);
+    }
+
+    #[test]
+    fn known_hosts_matching_and_replacing() {
+        let mut s = server("key", "");
+        assert_eq!(host_pattern(&s), "[example.com]:2222");
+        s.port = 22;
+        s.host = "Example.COM".into();
+        assert_eq!(host_pattern(&s), "example.com");
+
+        let file = "example.com ssh-ed25519 OLD\n[example.com]:2222 ssh-rsa OTHER\n";
+        assert!(is_known(file, "example.com"));
+        assert!(!is_known(file, "example.org"));
+        assert_eq!(
+            replace_known(file, "example.com", "example.com ssh-ed25519 NEW\n"),
+            "[example.com]:2222 ssh-rsa OTHER\nexample.com ssh-ed25519 NEW\n"
+        );
+    }
+
+    #[test]
+    fn cygwin_quoting() {
+        assert_eq!(cyg_quote("a b"), r#""a b""#);
+        assert_eq!(cyg_quote(r#"-oX="C:/a b""#), r#""-oX=""C:/a b""""#);
+        assert_eq!(cyg_quote(r"\sshfs\x\"), r#""\sshfs\x"\"#);
+        assert_eq!(cyg_quote("it's"), r#""it's""#);
+    }
+
+    #[test]
+    fn parses_fingerprint_from_ssh_log() {
+        let log = "debug1: kex: algorithm: curve25519-sha256\r\ndebug1: Server host key: ssh-ed25519 SHA256:abc123\r\n";
+        assert_eq!(fingerprint(log).as_deref(), Some("ssh-ed25519 SHA256:abc123"));
+        assert_eq!(fingerprint("ssh: connect to host h port 22: Connection refused"), None);
+    }
+
+    #[test]
+    fn host_key_failure_is_recognised() {
+        assert!(matches!(
+            mount_error("Host key for h has changed and you have requested strict checking.\r\nHost key verification failed.\r\n"),
+            MountError::HostKey
+        ));
+        assert!(matches!(
+            mount_error("read: Connection reset by peer\n"),
+            MountError::Other(m) if m == "read: Connection reset by peer"
+        ));
     }
 }
