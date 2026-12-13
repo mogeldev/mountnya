@@ -302,17 +302,13 @@ fn known_hosts_path(state: &AppState) -> PathBuf {
     state.config_path.with_file_name("known_hosts")
 }
 
-fn is_known(known_hosts: &str, pattern: &str) -> bool {
-    known_hosts
-        .lines()
-        .any(|l| l.split_whitespace().next() == Some(pattern))
-}
-
-/// `known_hosts` with every entry for `pattern` replaced by `lines`.
-fn replace_known(known_hosts: &str, pattern: &str, lines: &str) -> String {
+/// `known_hosts` with the entries for the hosts named in `lines` replaced by `lines`.
+fn replace_known(known_hosts: &str, lines: &str) -> String {
+    let name = |l: &str| l.split_whitespace().next().map(str::to_string);
+    let names: Vec<String> = lines.lines().filter_map(name).collect();
     let mut out: String = known_hosts
         .lines()
-        .filter(|l| l.split_whitespace().next() != Some(pattern))
+        .filter(|l| !matches!(name(l), Some(n) if names.contains(&n)))
         .map(|l| format!("{l}\n"))
         .collect();
     out.push_str(lines);
@@ -335,7 +331,9 @@ fn ssh_file_opt(name: &str, path: &Path) -> String {
 
 /// Connects once with SSHFS-Win's own ssh, which records the server's host key
 /// in a scratch file and stops before sending any credential.
-/// Returns the known_hosts line and the key's fingerprint.
+/// Returns the known_hosts line(s) and the key's fingerprint. The lines keep
+/// the host name ssh itself chose: with a `HostName` in ~/.ssh/config that is
+/// the real address, not the name entered in MountNya.
 fn scan_host_key(server: &Server, scratch: &Path) -> Result<(String, String), String> {
     let bin = sshfs_win()
         .ok_or_else(|| "SSHFS-Win is not installed.".to_string())?
@@ -349,6 +347,7 @@ fn scan_host_key(server: &Server, scratch: &Path) -> Result<(String, String), St
             "-oBatchMode=yes".into(),
             "-oStrictHostKeyChecking=accept-new".into(),
             "-oHashKnownHosts=no".into(),
+            "-oCheckHostIP=no".into(),
             ssh_file_opt("UserKnownHostsFile", scratch),
             "-oPreferredAuthentications=none".into(),
             "-oConnectTimeout=10".into(),
@@ -367,13 +366,13 @@ fn scan_host_key(server: &Server, scratch: &Path) -> Result<(String, String), St
     let log = String::from_utf8_lossy(&out.stderr);
     let recorded = fs::read_to_string(scratch).unwrap_or_default();
     let _ = fs::remove_file(scratch);
-    let pattern = host_pattern(server);
-    let line = recorded.lines().find_map(|l| {
-        let mut t = l.split_whitespace().skip(1);
-        Some(format!("{pattern} {} {}\n", t.next()?, t.next()?))
-    });
-    match (line, fingerprint(&log)) {
-        (Some(line), Some(fp)) => Ok((line, fp)),
+    let lines: String = recorded
+        .lines()
+        .filter(|l| !l.starts_with('#') && l.split_whitespace().count() >= 3)
+        .map(|l| format!("{l}\n"))
+        .collect();
+    match (lines.is_empty(), fingerprint(&log)) {
+        (false, Some(fp)) => Ok((lines, fp)),
         _ => {
             let reason = log.lines().rfind(|l| !l.starts_with("debug")).unwrap_or("").trim();
             Err(format!("Could not read the host key of {}. {reason}", server.host))
@@ -409,7 +408,8 @@ fn host_key_prompt(
 /* ------------------------------------------------------------------ */
 
 enum MountError {
-    HostKey,
+    /// ssh refused the server's key; `changed` unless the host was simply unknown.
+    HostKey { changed: bool },
     Other(String),
 }
 
@@ -432,6 +432,7 @@ fn sshfs_args(server: &Server, known_hosts: &Path) -> Vec<String> {
         "-ouid=-1,gid=-1".into(),
         "-ossh_command=/usr/bin/ssh.exe".into(),
         "-oStrictHostKeyChecking=yes".into(),
+        "-oCheckHostIP=no".into(),
         opt_escape(&ssh_file_opt("UserKnownHostsFile", known_hosts)),
         "-oNumberOfPasswordPrompts=1".into(),
         format!("-oPort={}", server.port),
@@ -444,7 +445,9 @@ fn sshfs_args(server: &Server, known_hosts: &Path) -> Vec<String> {
 
 fn mount_error(stderr: &str) -> MountError {
     if stderr.contains("Host key verification failed") {
-        return MountError::HostKey;
+        // ssh: "No ECDSA host key is known for h and you have requested strict checking."
+        let unknown = stderr.contains("host key is known for");
+        return MountError::HostKey { changed: !unknown };
     }
     let msg = stderr
         .lines()
@@ -734,11 +737,6 @@ fn do_mount(app: &AppHandle, state: &AppState, id: &str) -> Result<MountOutcome,
     }
 
     let known_hosts = known_hosts_path(state);
-    let trusted = fs::read_to_string(&known_hosts).unwrap_or_default();
-    if !is_known(&trusted, &host_pattern(&server)) {
-        return host_key_prompt(state, &server, false).map(MountOutcome::Trust);
-    }
-
     let secret = if server.auth == "password" {
         Some(cred_get(&server.id).ok_or_else(|| {
             "No password stored for this server. Edit it and enter the password.".to_string()
@@ -755,8 +753,10 @@ fn do_mount(app: &AppHandle, state: &AppState, id: &str) -> Result<MountOutcome,
                 .insert(server.drive.clone(), child);
             Ok(MountOutcome::Done(snapshot(app, state)))
         }
-        // A trusted server failed verification: its key has changed.
-        Err(MountError::HostKey) => host_key_prompt(state, &server, true).map(MountOutcome::Trust),
+        // ssh checks the key before any credential is sent; ask the user.
+        Err(MountError::HostKey { changed }) => {
+            host_key_prompt(state, &server, changed).map(MountOutcome::Trust)
+        }
         Err(MountError::Other(msg)) => Err(msg),
     }
 }
@@ -789,7 +789,7 @@ fn trust_host_key(
     }
     let path = known_hosts_path(&state);
     let current = fs::read_to_string(&path).unwrap_or_default();
-    write_atomic(&path, &replace_known(&current, &pattern, &lines))?;
+    write_atomic(&path, &replace_known(&current, &lines))?;
     do_mount(&app, &state, &id)
 }
 
@@ -1088,12 +1088,10 @@ mod tests {
         s.host = "Example.COM".into();
         assert_eq!(host_pattern(&s), "example.com");
 
-        let file = "example.com ssh-ed25519 OLD\n[example.com]:2222 ssh-rsa OTHER\n";
-        assert!(is_known(file, "example.com"));
-        assert!(!is_known(file, "example.org"));
+        let file = "example.com ssh-ed25519 OLD\n[example.com]:2222 ssh-rsa OTHER\n\n";
         assert_eq!(
-            replace_known(file, "example.com", "example.com ssh-ed25519 NEW\n"),
-            "[example.com]:2222 ssh-rsa OTHER\nexample.com ssh-ed25519 NEW\n"
+            replace_known(file, "example.com ssh-ed25519 NEW\n"),
+            "[example.com]:2222 ssh-rsa OTHER\n\nexample.com ssh-ed25519 NEW\n"
         );
     }
 
@@ -1116,7 +1114,11 @@ mod tests {
     fn host_key_failure_is_recognised() {
         assert!(matches!(
             mount_error("Host key for h has changed and you have requested strict checking.\r\nHost key verification failed.\r\n"),
-            MountError::HostKey
+            MountError::HostKey { changed: true }
+        ));
+        assert!(matches!(
+            mount_error("No ECDSA host key is known for 192.168.0.2 and you have requested strict checking.\r\nHost key verification failed.\r\n"),
+            MountError::HostKey { changed: false }
         ));
         assert!(matches!(
             mount_error("read: Connection reset by peer\n"),
