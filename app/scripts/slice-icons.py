@@ -9,9 +9,10 @@ from PIL import Image, ImageDraw, ImageFilter
 import os
 import collections
 
-SRC = r"C:\Users\admin\Downloads\cute-ssh\assets\source"
-UI = r"C:\Users\admin\Downloads\cute-ssh\app\ui\assets"
-ICONS = r"C:\Users\admin\Downloads\cute-ssh\app\src-tauri\icons"
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+SRC = os.path.join(ROOT, "assets", "source")
+UI = os.path.join(ROOT, "app", "ui", "assets")
+ICONS = os.path.join(ROOT, "app", "src-tauri", "icons")
 os.makedirs(UI, exist_ok=True)
 
 

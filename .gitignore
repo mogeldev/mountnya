@@ -17,3 +17,6 @@ app/src-tauri/deps/*.msi
 # Windows
 Thumbs.db
 desktop.ini
+
+# Von Tauri bei jedem Build erzeugt
+app/src-tauri/gen/schemas/

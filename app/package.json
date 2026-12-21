@@ -1,7 +1,6 @@
 {
   "name": "mountnya",
   "private": true,
-  "version": "0.1.9",
   "scripts": {
     "dev": "tauri dev",
     "build": "tauri build",

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, PhysicalPosition, State, WebviewWindow, WindowEvent,
+    AppHandle, LogicalSize, Manager, PhysicalPosition, PhysicalRect, PhysicalSize, State,
+    WebviewWindow, WindowEvent,
 };
 use tauri_plugin_autostart::ManagerExt;
 
@@ -65,7 +66,8 @@ struct Deps {
 struct Bootstrap {
     servers: Vec<Server>,
     used_drives: Vec<String>,
-    mounted_drives: Vec<String>,
+    /// Ids of the connected servers.
+    mounted: Vec<String>,
     deps: Deps,
     autostart: bool,
 }
@@ -88,11 +90,19 @@ enum MountOutcome {
     Trust(HostKeyPrompt),
 }
 
+struct Mount {
+    drive: String,
+    /// The running sshfs; killing it unmounts the drive. None while still connecting.
+    child: Option<Child>,
+}
+
 struct AppState {
     servers: Mutex<Vec<Server>>,
     config_path: PathBuf,
-    /// Running sshfs processes by drive letter; killing one unmounts its drive.
-    mounts: Mutex<HashMap<String, Child>>,
+    /// servers.json exists but could not be read or set aside, so it must not be overwritten.
+    config_locked: bool,
+    /// Connected and connecting servers by id.
+    mounts: Mutex<HashMap<String, Mount>>,
     /// Scanned host keys awaiting confirmation: server id -> (known_hosts name, lines).
     pending_keys: Mutex<HashMap<String, (String, String)>>,
 }
@@ -101,15 +111,17 @@ struct AppState {
 /* Configuration                                                      */
 /* ------------------------------------------------------------------ */
 
-fn load_servers(path: &Path) -> Vec<Server> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
+/// Returns the servers and whether the file is unreadable but still in place.
+fn load_servers(path: &Path) -> (Vec<Server>, bool) {
+    let raw = match fs::read(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return (Vec::new(), false),
+        raw => raw,
     };
-    serde_json::from_str(&raw).unwrap_or_else(|_| {
+    match raw.ok().and_then(|r| serde_json::from_slice(&r).ok()) {
+        Some(servers) => (servers, false),
         // Keep the unreadable file so the next save cannot destroy it.
-        let _ = fs::rename(path, path.with_extension("json.bad"));
-        Vec::new()
-    })
+        None => (Vec::new(), fs::rename(path, path.with_extension("json.bad")).is_err()),
+    }
 }
 
 fn new_id() -> String {
@@ -122,6 +134,9 @@ fn new_id() -> String {
 }
 
 fn persist(state: &AppState, servers: &[Server]) -> Result<(), String> {
+    if state.config_locked {
+        return Err("servers.json could not be read, so it is not overwritten. Please restart MountNya.".into());
+    }
     let raw = serde_json::to_string_pretty(servers).map_err(|e| e.to_string())?;
     write_atomic(&state.config_path, &raw)
 }
@@ -195,21 +210,29 @@ fn deps() -> Deps {
     }
 }
 
+/// One bit per drive letter in use, A first. Unlike opening `X:\`, this never
+/// waits for a hanging network drive and also counts empty card readers.
+#[cfg(windows)]
+fn drive_mask() -> u32 {
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() }
+}
+
+#[cfg(not(windows))]
+fn drive_mask() -> u32 {
+    0
+}
+
 fn used_drives() -> Vec<String> {
-    (b'A'..=b'Z')
-        .filter_map(|c| {
-            let letter = c as char;
-            if Path::new(&format!("{letter}:\\")).exists() {
-                Some(letter.to_string())
-            } else {
-                None
-            }
-        })
+    let mask = drive_mask();
+    ('A'..='Z')
+        .enumerate()
+        .filter(|(i, _)| mask & (1 << i) != 0)
+        .map(|(_, letter)| letter.to_string())
         .collect()
 }
 
 fn drive_in_use(letter: &str) -> bool {
-    Path::new(&format!("{letter}:\\")).exists()
+    drive_index(letter).is_some_and(|i| drive_mask() & (1 << i) != 0)
 }
 
 /* ------------------------------------------------------------------ */
@@ -475,6 +498,9 @@ fn sshfs_args(server: &Server, known_hosts: &Path) -> Vec<String> {
         "-ossh_command=/usr/bin/ssh.exe".into(),
         "-oStrictHostKeyChecking=yes".into(),
         "-oCheckHostIP=no".into(),
+        // Ends sshfs about a minute after the server stops answering (sleep, Wi-Fi change).
+        "-oServerAliveInterval=15".into(),
+        "-oServerAliveCountMax=3".into(),
         opt_escape(&ssh_file_opt("UserKnownHostsFile", known_hosts)),
         "-oNumberOfPasswordPrompts=1".into(),
         format!("-oPort={}", server.port),
@@ -543,8 +569,7 @@ fn spawn_sshfs(
             Ok(None) if drive_in_use(&server.drive) => return Ok(child),
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(200)),
             other => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child);
                 return Err(MountError::Other(match other {
                     Err(e) => e.to_string(),
                     _ => format!("Timed out connecting to {}.", server.host),
@@ -554,28 +579,45 @@ fn spawn_sshfs(
     }
 }
 
-fn unmount_drive(state: &AppState, drive: &str) {
-    let child = state.mounts.lock().ok().and_then(|mut m| m.remove(drive));
-    if let Some(mut child) = child {
-        let _ = child.kill();
-        let _ = child.wait();
-        announce_removed(drive);
+fn stop(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Disconnects a server. One that is still connecting is stopped by `finish_mount`.
+fn unmount(state: &AppState, id: &str) {
+    let mount = state.mounts.lock().ok().and_then(|mut m| m.remove(id));
+    if let Some(Mount { drive, child: Some(mut child) }) = mount {
+        stop(&mut child);
+        announce_removed(&drive);
     }
 }
 
-/// Drives whose sshfs is still running; one that died (connection lost) is dropped.
-fn mounted_drives(state: &AppState) -> Vec<String> {
+/// Servers whose sshfs is still running; one that died (connection lost) is dropped.
+fn mounted(state: &AppState) -> Vec<String> {
     let Ok(mut mounts) = state.mounts.lock() else {
         return Vec::new();
     };
-    mounts.retain(|drive, child| {
-        let alive = matches!(child.try_wait(), Ok(None));
+    let mut gone = Vec::new();
+    mounts.retain(|_, m| {
+        let alive = match &mut m.child {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => true,
+        };
         if !alive {
-            announce_removed(drive);
+            gone.push(m.drive.clone());
         }
         alive
     });
-    mounts.keys().cloned().collect()
+    let ids = mounts
+        .iter()
+        .filter(|(_, m)| m.child.is_some())
+        .map(|(id, _)| id.clone())
+        .collect();
+    // The broadcast can wait for other apps, so not while holding the lock.
+    drop(mounts);
+    gone.iter().for_each(|drive| announce_removed(drive));
+    ids
 }
 
 /// Tells Explorer a drive letter is gone, as `DefineDosDevice` does on a clean
@@ -628,21 +670,32 @@ fn drive_index(drive: &str) -> Option<u32> {
 /* Window and tray                                                    */
 /* ------------------------------------------------------------------ */
 
+const WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(420.0, 660.0);
+
+/// The bottom right corner of the work area (the screen without the taskbar),
+/// lower than usual if the screen is too small.
+fn popover_rect(
+    area: &PhysicalRect<i32, u32>,
+    scale: f64,
+) -> (PhysicalPosition<i32>, PhysicalSize<u32>) {
+    const GAP: u32 = 12;
+    let mut size: PhysicalSize<u32> = WINDOW_SIZE.to_physical(scale);
+    size.height = size.height.min(area.size.height.saturating_sub(GAP));
+    let x = area.position.x + area.size.width as i32 - (size.width + GAP) as i32;
+    let y = area.position.y + area.size.height as i32 - (size.height + GAP) as i32;
+    (PhysicalPosition::new(x, y), size)
+}
+
 fn position_bottom_right(win: &WebviewWindow) {
-    let size = win
-        .outer_size()
-        .unwrap_or(tauri::PhysicalSize::new(380, 588));
     let monitor = win
         .current_monitor()
         .ok()
         .flatten()
         .or_else(|| win.primary_monitor().ok().flatten());
     if let Some(m) = monitor {
-        let ms = m.size();
-        let mp = m.position();
-        let x = mp.x + ms.width as i32 - size.width as i32 - 12;
-        let y = mp.y + ms.height as i32 - size.height as i32 - 64;
-        let _ = win.set_position(PhysicalPosition::new(x, y));
+        let (position, size) = popover_rect(m.work_area(), m.scale_factor());
+        let _ = win.set_size(size);
+        let _ = win.set_position(position);
     }
 }
 
@@ -654,11 +707,21 @@ fn show_window(app: &AppHandle) {
     }
 }
 
+/// When the window last hid because it lost the focus.
+static FOCUS_LOST: Mutex<Option<Instant>> = Mutex::new(None);
+
 fn toggle_window(app: &AppHandle) {
+    // Clicking the tray icon takes the focus, which has just hidden an open window:
+    // the click meant "close", so do not open it again.
+    // shortcut: a tray click held longer than 300 ms reopens it, track button-down if that annoys.
+    let just_hidden = FOCUS_LOST
+        .lock()
+        .is_ok_and(|t| t.is_some_and(|t| t.elapsed() < Duration::from_millis(300)));
+
     if let Some(win) = app.get_webview_window("main") {
         if win.is_visible().unwrap_or(false) {
             let _ = win.hide();
-        } else {
+        } else if !just_hidden {
             show_window(app);
         }
     }
@@ -704,6 +767,9 @@ fn setup_window(win: WebviewWindow) {
     let handle = win.clone();
     win.on_window_event(move |event| {
         if let WindowEvent::Focused(false) = event {
+            if let Ok(mut t) = FOCUS_LOST.lock() {
+                *t = Some(Instant::now());
+            }
             let _ = handle.hide();
         }
     });
@@ -717,7 +783,7 @@ fn snapshot(app: &AppHandle, state: &AppState) -> Bootstrap {
     Bootstrap {
         servers: state.servers.lock().map(|s| s.clone()).unwrap_or_default(),
         used_drives: used_drives(),
-        mounted_drives: mounted_drives(state),
+        mounted: mounted(state),
         deps: deps(),
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
     }
@@ -734,9 +800,15 @@ fn bootstrap(app: AppHandle, state: State<'_, AppState>) -> Bootstrap {
 fn save_server(
     app: AppHandle,
     state: State<'_, AppState>,
-    mut server: Server,
-    secret: Option<String>,
+    server: Server,
+    secret: String,
 ) -> Result<Bootstrap, String> {
+    store_server(&state, server, &secret)?;
+    Ok(snapshot(&app, &state))
+}
+
+/// Adds or updates a server. An empty `secret` keeps the stored password.
+fn store_server(state: &AppState, mut server: Server, secret: &str) -> Result<(), String> {
     let host = server.host.trim().to_string();
     let user = server.user.trim().to_string();
     if host.is_empty() || user.is_empty() {
@@ -749,7 +821,7 @@ fn save_server(
         .trim()
         .trim_end_matches(':')
         .to_uppercase();
-    if server.drive.len() != 1 || !server.drive.as_bytes()[0].is_ascii_alphabetic() {
+    if drive_index(&server.drive).is_none() {
         return Err("Choose a drive letter.".into());
     }
     if server.port == 0 {
@@ -761,26 +833,38 @@ fn save_server(
     if server.id.trim().is_empty() {
         server.id = new_id();
     }
+    let id = server.id.clone();
+    let uses_key = server.auth == "key";
 
-    {
-        let mut list = state.servers.lock().map_err(|e| e.to_string())?;
-        if let Some(slot) = list.iter_mut().find(|s| s.id == server.id) {
-            *slot = server.clone();
-        } else {
-            list.push(server.clone());
-        }
-        persist(&state, &list)?;
-    }
-
-    if let Some(secret) = secret {
-        if secret.is_empty() {
-            cred_delete(&server.id);
-        } else {
-            cred_set(&server.id, &secret)?;
+    mounted(state); // drops a connection that has died, so it cannot block the edit
+    let mut list = state.servers.lock().map_err(|e| e.to_string())?;
+    if let Some(m) = state.mounts.lock().map_err(|e| e.to_string())?.get(&id) {
+        if m.drive != server.drive {
+            return Err("Disconnect this server before changing its drive letter.".into());
         }
     }
 
-    Ok(snapshot(&app, &state))
+    // The list changes last: after a failed save, a retry must not add the server twice.
+    if !uses_key && !secret.is_empty() {
+        cred_set(&id, secret)?;
+    }
+    let mut next = list.clone();
+    let known = next.iter().position(|s| s.id == id);
+    match known {
+        Some(i) => next[i] = server,
+        None => next.push(server),
+    }
+    if let Err(e) = persist(state, &next) {
+        if known.is_none() {
+            cred_delete(&id);
+        }
+        return Err(e);
+    }
+    *list = next;
+    if uses_key {
+        cred_delete(&id);
+    }
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -789,71 +873,100 @@ fn delete_server(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Bootstrap, String> {
-    {
-        let mut list = state.servers.lock().map_err(|e| e.to_string())?;
-        if let Some(server) = list.iter().find(|s| s.id == id) {
-            unmount_drive(&state, &server.drive);
-        }
-        list.retain(|s| s.id != id);
-        persist(&state, &list)?;
-    }
-    cred_delete(&id);
-    if let Ok(mut pending) = state.pending_keys.lock() {
-        pending.remove(&id);
-    }
+    remove_server(&state, &id)?;
     Ok(snapshot(&app, &state))
 }
 
-fn find_server(state: &AppState, id: &str) -> Result<Server, String> {
-    let list = state.servers.lock().map_err(|e| e.to_string())?;
-    list.iter()
+fn remove_server(state: &AppState, id: &str) -> Result<(), String> {
+    {
+        let mut list = state.servers.lock().map_err(|e| e.to_string())?;
+        let mut next = list.clone();
+        next.retain(|s| s.id != id);
+        persist(state, &next)?;
+        *list = next;
+    }
+    unmount(state, id);
+    cred_delete(id);
+    if let Ok(mut pending) = state.pending_keys.lock() {
+        pending.remove(id);
+    }
+    Ok(())
+}
+
+fn find_server(servers: &[Server], id: &str) -> Result<Server, String> {
+    servers
+        .iter()
         .find(|s| s.id == id)
         .cloned()
         .ok_or_else(|| "Server not found.".to_string())
 }
 
-/// Mounts only over a host key the user confirmed; otherwise asks for one.
-fn do_mount(app: &AppHandle, state: &AppState, id: &str) -> Result<MountOutcome, String> {
-    let server = find_server(state, id)?;
-
+/// Claims the server's drive letter before connecting, so nothing else can take it
+/// and a delete or edit during the connection is noticed.
+fn reserve(state: &AppState, id: &str) -> Result<Server, String> {
+    let servers = state.servers.lock().map_err(|e| e.to_string())?;
+    let server = find_server(&servers, id)?;
     if server.drive.trim().is_empty() {
         return Err("No drive letter selected.".into());
     }
-    if drive_in_use(&server.drive) {
+    let mut mounts = state.mounts.lock().map_err(|e| e.to_string())?;
+    if mounts.contains_key(id) {
+        return Err("This server is already connected or connecting.".into());
+    }
+    if drive_in_use(&server.drive) || mounts.values().any(|m| m.drive == server.drive) {
         return Err(format!(
             "Drive {}: is already in use. Please choose another letter.",
             server.drive
         ));
     }
-    if !winfsp_installed() {
-        return Err("WinFsp is not installed.".into());
-    }
-    if sshfs_win().is_none() {
-        return Err("SSHFS-Win is not installed.".into());
-    }
+    mounts.insert(id.to_string(), Mount { drive: server.drive.clone(), child: None });
+    Ok(server)
+}
 
-    let known_hosts = known_hosts_path(state);
+fn connect(state: &AppState, server: &Server) -> Result<Child, MountError> {
+    if !winfsp_installed() {
+        return Err(MountError::Other("WinFsp is not installed.".into()));
+    }
     let secret = if server.auth == "password" {
         Some(cred_get(&server.id).ok_or_else(|| {
-            "No password stored for this server. Edit it and enter the password.".to_string()
+            MountError::Other(
+                "No password stored for this server. Edit it and enter the password.".into(),
+            )
         })?)
     } else {
         None
     };
-    match spawn_sshfs(&server, &known_hosts, secret.as_deref()) {
+    spawn_sshfs(server, &known_hosts_path(state), secret.as_deref())
+}
+
+/// Records the running sshfs, or stops it if the server was deleted while connecting.
+fn finish_mount(state: &AppState, server: &Server, mut child: Child) -> Result<(), String> {
+    if let Some(m) = state.mounts.lock().map_err(|e| e.to_string())?.get_mut(&server.id) {
+        m.child = Some(child);
+        return Ok(());
+    }
+    stop(&mut child);
+    announce_removed(&server.drive);
+    Err("The server was deleted while connecting.".into())
+}
+
+/// Mounts only over a host key the user confirmed; otherwise asks for one.
+fn do_mount(app: &AppHandle, state: &AppState, id: &str) -> Result<MountOutcome, String> {
+    let server = reserve(state, id)?;
+    let error = match connect(state, &server) {
         Ok(child) => {
-            state
-                .mounts
-                .lock()
-                .map_err(|e| e.to_string())?
-                .insert(server.drive.clone(), child);
-            Ok(MountOutcome::Done(snapshot(app, state)))
+            finish_mount(state, &server, child)?;
+            return Ok(MountOutcome::Done(snapshot(app, state)));
         }
+        Err(e) => e,
+    };
+    unmount(state, id); // gives the letter back
+    match error {
         // ssh checks the key before any credential is sent; ask the user.
-        Err(MountError::HostKey { changed }) => {
+        MountError::HostKey { changed } => {
             host_key_prompt(state, &server, changed).map(MountOutcome::Trust)
         }
-        Err(MountError::Other(msg)) => Err(msg),
+        MountError::Other(msg) => Err(msg),
     }
 }
 
@@ -873,7 +986,7 @@ fn trust_host_key(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<MountOutcome, String> {
-    let server = find_server(&state, &id)?;
+    let server = find_server(&state.servers.lock().map_err(|e| e.to_string())?, &id)?;
     let (pattern, lines) = state
         .pending_keys
         .lock()
@@ -895,8 +1008,7 @@ fn unmount_server(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Bootstrap, String> {
-    let server = find_server(&state, &id)?;
-    unmount_drive(&state, &server.drive);
+    unmount(&state, &id);
     Ok(snapshot(&app, &state))
 }
 
@@ -911,52 +1023,49 @@ fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
     Ok(manager.is_enabled().unwrap_or(enabled))
 }
 
+/// Runs an installer as administrator and passes on its exit code. A declined
+/// UAC prompt throws, which ends PowerShell with code 1.
+fn install_script(msi: &Path) -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $p = Start-Process -FilePath msiexec.exe -ArgumentList '/i \"{}\" /qn /norestart' -Verb RunAs -Wait -PassThru; \
+         exit $p.ExitCode",
+        msi.display().to_string().replace('\'', "''")
+    )
+}
+
 #[tauri::command(async)]
 fn install_deps(app: AppHandle) -> Result<(), String> {
-    let base = app.path().resource_dir().map_err(|e| e.to_string())?;
-    let mut msis: Vec<PathBuf> = Vec::new();
-    for dir in [base.clone(), base.join("deps")] {
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path
-                    .extension()
-                    .map(|e| e.eq_ignore_ascii_case("msi"))
-                    .unwrap_or(false)
-                {
-                    msis.push(path);
-                }
-            }
+    let deps = app.path().resource_dir().map_err(|e| e.to_string())?.join("deps");
+    for (name, installed) in [
+        ("winfsp.msi", winfsp_installed()),
+        ("sshfs-win.msi", sshfs_win().is_some()),
+    ] {
+        if installed {
+            continue;
         }
-    }
-    if msis.is_empty() {
-        return Err(
-            "No installer files found. Please install WinFsp and SSHFS-Win manually."
-                .into(),
-        );
-    }
-    // WinFsp first, then SSHFS-Win.
-    msis.sort_by_key(|p| {
-        let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-        if name.contains("winfsp") { 0 } else { 1 }
-    });
-
-    for msi in msis {
-        let script = format!(
-            "Start-Process -FilePath msiexec.exe -ArgumentList '/i \"{}\" /qn /norestart' -Verb RunAs -Wait",
-            msi.display()
-        );
+        let msi = deps.join(name);
+        if !msi.exists() {
+            return Err(format!(
+                "{name} was not found. Please install WinFsp and SSHFS-Win manually."
+            ));
+        }
         let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script]);
+        cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command"]);
+        cmd.arg(install_script(&msi));
         hide_console(&mut cmd);
         let status = cmd
             .status()
             .map_err(|e| format!("Starting installation: {e}"))?;
-        if !status.success() {
-            return Err(format!(
-                "Installation of {} was cancelled.",
-                msi.file_name().unwrap_or_default().to_string_lossy()
-            ));
+        match status.code() {
+            Some(0 | 3010) => {} // 3010: installed, Windows wants a restart
+            Some(1 | 1602) => return Err(format!("Installation of {name} was cancelled.")),
+            code => {
+                return Err(format!(
+                    "Installation of {name} failed (code {}).",
+                    code.unwrap_or(-1)
+                ))
+            }
         }
     }
     Ok(())
@@ -980,6 +1089,9 @@ fn quit_app(app: AppHandle) {
 
 fn main() {
     tauri::Builder::default()
+        // Must be the first plugin. A second copy would have its own server list and
+        // overwrite this one's, so starting MountNya again only opens the window.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show_window(app)))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![]),
@@ -1014,12 +1126,21 @@ fn main() {
             };
             let config_path = config_dir.join("servers.json");
             let first_run = !config_path.exists();
-            let servers = load_servers(&config_path);
+            let (servers, config_locked) = load_servers(&config_path);
             let empty = servers.is_empty();
+
+            // If the last run was killed (update, crash), Explorer still shows its drives.
+            let stale: Vec<String> = servers
+                .iter()
+                .map(|s| s.drive.clone())
+                .filter(|d| !drive_in_use(d))
+                .collect();
+            thread::spawn(move || stale.iter().for_each(|d| announce_removed(d)));
 
             app.manage(AppState {
                 servers: Mutex::new(servers),
                 config_path,
+                config_locked,
                 mounts: Mutex::new(HashMap::new()),
                 pending_keys: Mutex::new(HashMap::new()),
             });
@@ -1050,7 +1171,7 @@ fn main() {
                 tauri::WebviewUrl::App("index.html".into()),
             )
             .title("MountNya")
-            .inner_size(420.0, 660.0)
+            .inner_size(WINDOW_SIZE.width, WINDOW_SIZE.height)
             .decorations(false)
             .resizable(false)
             .visible(false)
@@ -1074,13 +1195,13 @@ fn main() {
             // The drives live in our sshfs processes: unmount them on quit
             // instead of leaving orphans no later run can disconnect.
             if let (tauri::RunEvent::Exit, Some(state)) = (event, app.try_state::<AppState>()) {
-                let drives: Vec<String> = state
+                let ids: Vec<String> = state
                     .mounts
                     .lock()
                     .map(|m| m.keys().cloned().collect())
                     .unwrap_or_default();
-                for drive in drives {
-                    unmount_drive(&state, &drive);
+                for id in ids {
+                    unmount(&state, &id);
                 }
             }
         });
@@ -1140,16 +1261,136 @@ mod tests {
         );
     }
 
-    #[test]
-    fn broken_config_is_kept_not_overwritten() {
+    fn test_dir() -> PathBuf {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("test-{}", new_id()));
         fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn state_with(servers: Vec<Server>) -> AppState {
+        AppState {
+            servers: Mutex::new(servers),
+            config_path: test_dir().join("servers.json"),
+            config_locked: false,
+            mounts: Mutex::new(HashMap::new()),
+            pending_keys: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn clean_up(state: &AppState) {
+        let _ = fs::remove_dir_all(state.config_path.parent().unwrap());
+    }
+
+    /// Two servers that share a free drive letter.
+    fn two_on_one_letter() -> (Server, Server) {
+        let used = used_drives();
+        let free = ('A'..='Z').rev().map(String::from).find(|l| !used.contains(l)).unwrap();
+        let on = |id: &str| Server { id: id.into(), drive: free.clone(), ..server("key", "") };
+        (on("test-a"), on("test-b"))
+    }
+
+    /// Stands in for a running sshfs.
+    fn long_process() -> Child {
+        let mut cmd = Command::new("ping");
+        cmd.args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null());
+        cmd.spawn().unwrap()
+    }
+
+    #[test]
+    fn unreadable_config_is_kept_not_overwritten() {
+        let dir = test_dir();
         let path = dir.join("servers.json");
-        fs::write(&path, "{broken").unwrap();
-        assert!(load_servers(&path).is_empty());
-        assert!(!path.exists());
-        assert!(dir.join("servers.json.bad").exists());
+        assert!(matches!(load_servers(&path), (s, false) if s.is_empty()));
+        // Broken JSON, and an umlaut saved in the old Windows encoding.
+        for raw in [&b"{broken"[..], &b"[{\"name\":\"B\xfcro\"}]"[..]] {
+            fs::write(&path, raw).unwrap();
+            assert!(matches!(load_servers(&path), (s, false) if s.is_empty()));
+            assert!(!path.exists());
+            assert_eq!(fs::read(dir.join("servers.json.bad")).unwrap(), raw);
+        }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locked_config_is_never_overwritten() {
+        let state = AppState { config_locked: true, ..state_with(Vec::new()) };
+        fs::write(&state.config_path, "original").unwrap();
+        assert!(store_server(&state, server("key", ""), "").is_err());
+        assert!(state.servers.lock().unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&state.config_path).unwrap(), "original");
+        clean_up(&state);
+    }
+
+    // Uses the real Credential Manager under a unique id and removes the entry again.
+    #[test]
+    fn editing_keeps_the_password_until_the_server_uses_a_key() {
+        let state = state_with(Vec::new());
+        let id = format!("test-{}", new_id());
+        let edit = |auth: &str, name: &str, secret: &str| {
+            let s = Server { id: id.clone(), name: name.into(), ..server(auth, "") };
+            store_server(&state, s, secret).unwrap();
+            cred_get(&id)
+        };
+        let stored = edit("password", "A", "test-only");
+        let renamed = edit("password", "B", "");
+        let with_key = edit("key", "B", "");
+        cred_delete(&id);
+        clean_up(&state);
+        assert_eq!(stored.as_deref(), Some("test-only"));
+        assert_eq!(renamed.as_deref(), Some("test-only"));
+        assert_eq!(with_key, None);
+        assert_eq!(state.servers.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_shared_letter_never_mixes_up_two_servers() {
+        let (a, b) = two_on_one_letter();
+        let state = state_with(vec![a.clone(), b.clone()]);
+        reserve(&state, &a.id).unwrap();
+        assert!(reserve(&state, &a.id).is_err());
+        assert!(reserve(&state, &b.id).is_err());
+        assert!(mounted(&state).is_empty()); // still connecting
+        finish_mount(&state, &a, long_process()).unwrap();
+        assert_eq!(mounted(&state), [a.id.as_str()]);
+
+        let moved = Server { drive: "C".into(), ..a.clone() };
+        assert!(store_server(&state, moved, "").is_err());
+
+        remove_server(&state, &b.id).unwrap();
+        assert_eq!(mounted(&state), [a.id.as_str()]);
+        unmount(&state, &a.id);
+        assert!(mounted(&state).is_empty());
+        clean_up(&state);
+    }
+
+    #[test]
+    fn deleting_while_connecting_leaves_no_drive() {
+        let (a, _) = two_on_one_letter();
+        let state = state_with(vec![a.clone()]);
+        let server = reserve(&state, &a.id).unwrap();
+        remove_server(&state, &a.id).unwrap();
+        assert!(finish_mount(&state, &server, long_process()).is_err());
+        assert!(state.mounts.lock().unwrap().is_empty());
+        clean_up(&state);
+    }
+
+    #[test]
+    fn window_fits_the_screen_above_the_taskbar() {
+        let area = |w, h| PhysicalRect {
+            position: PhysicalPosition::new(0, 0),
+            size: PhysicalSize::new(w, h),
+        };
+        let (pos, size) = popover_rect(&area(1920, 1032), 1.0);
+        assert_eq!((pos.x, pos.y, size.width, size.height), (1488, 360, 420, 660));
+        // 1080p at 175 %: 1155 px would not fit.
+        let (pos, size) = popover_rect(&area(1920, 996), 1.75);
+        assert_eq!((pos.y, size.height), (0, 984));
+    }
+
+    #[test]
+    fn installer_path_is_quoted_for_powershell() {
+        let script = install_script(Path::new(r"C:\It's here\winfsp.msi"));
+        assert!(script.contains(r#"'/i "C:\It''s here\winfsp.msi" /qn /norestart'"#), "{script}");
     }
 
     #[test]
@@ -1180,6 +1421,7 @@ mod tests {
         assert!(args.contains(&"-oStrictHostKeyChecking=yes".to_string()));
         assert!(args.contains(&r#"-oUserKnownHostsFile="C:/Users/A\, B/known_hosts""#.to_string()));
         assert!(args.contains(&"-opassword_stdin".to_string()));
+        assert!(args.contains(&"-oServerAliveInterval=15".to_string()));
         assert!(args.contains(&r"--VolumePrefix=\sshfs.r\u@example.com!2222\srv".to_string()));
         assert!(!args.iter().any(|a| a.contains("StrictHostKeyChecking=no")));
         assert_eq!(&args[args.len() - 2..], ["u@example.com:/srv", "W:"]);
