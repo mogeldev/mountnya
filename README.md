@@ -1,5 +1,7 @@
 # MountNya
 
+[![Build Status](https://github.com/mogeldev/mountnya/actions/workflows/build.yml/badge.svg)](https://github.com/mogeldev/mountnya/actions/workflows/build.yml)
+
 SSH servers as Windows drive letters. Tauri v2 tray app on top of SSHFS-Win + WinFsp.
 
 ## Install
